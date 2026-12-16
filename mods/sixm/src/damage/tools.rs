@@ -136,9 +136,10 @@ pub(crate) fn fit_items(entries: &[Vec<String>]) -> Result<Vec<u32>, &'static st
     }).collect()
 }
 
-/// What `car.fit(looks [, remove])` answers a script: how many items were sent
-/// to the game (the native doesn't say whether one took), or why none were. The same rules as `car.repair()`: the driver's
-/// seat of your own car, standing still, in free roam. `remove` goes first, so
+/// What `car.fit(looks [, remove])` answers a script: how many items, removals
+/// and additions together, were sent to the game (the native doesn't say
+/// whether one took), or why none were. The same rules as `car.repair()`: the
+/// driver's seat of your own car, standing still, in free roam. `remove` goes first, so
 /// a script can swap a livery or light set for another. A `kit` given with the
 /// looks must be this car's own (as `car.looks` and `car_looks` read it);
 /// otherwise nothing is fitted. The game decides what an item does on this
@@ -196,8 +197,8 @@ pub(crate) fn model(m: &Mod) -> Option<String> {
 
 /// What `car.looks()` answers: the kit and every `(slot, item)` fitted on the
 /// car you are in (any seat), as shared looks carry them (paint and livery
-/// first, up to 256), or None when not in one or this game build can't be
-/// read. Read only.
+/// first, up to 256), or None when not in one, when this game build can't be
+/// read, or when the car's looks aren't readable (see `readable`). Read only.
 pub(crate) fn looks(m: &Mod) -> Option<(u32, Vec<(u32, u32)>)> {
     let car = world::vehicle_of(m, game::player_ped(m)?)?;
     if !alive(m, car) { return None; }

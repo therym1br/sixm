@@ -3579,8 +3579,8 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
     car_door_functions(vm, shared, m)?;
     {
         let (shared, m) = (shared.clone(), m.clone());
-        // `car.fit(looks [, remove])`: true and how many items were sent to the game,
-        // or false and why. `looks` is a list of parts, or `{kit?, parts}` as
+        // `car.fit(looks [, remove])`: true and how many items (removals and
+        // additions) were sent to the game, or false and why. `looks` is a list of parts, or `{kit?, parts}` as
         // `car.looks()` and the server's `car_looks` give it.
         vm.function("car", "fit", move |lua, (looks, remove): (mlua::Table, Option<mlua::Table>)| {
             let answer = fit_args(&looks, remove.as_ref()).and_then(|(kit, add, remove)| {
@@ -3702,7 +3702,10 @@ fn fit_args(looks: &mlua::Table, remove: Option<&mlua::Table>) -> Result<(Option
         mlua::Value::Table(parts) => {
             let kit = match looks.raw_get::<mlua::Value>("kit").map_err(|_| "The kit is a hex string.")? {
                 mlua::Value::String(k) => Some(
-                    k.to_str().ok().and_then(|k| crate::damage::tools::hex_hash(&k)).ok_or("The kit is not up to 8 hex digits.")?,
+                    (k.as_bytes().len() <= "0x00000000".len())
+                        .then(|| k.to_str().ok().and_then(|k| crate::damage::tools::hex_hash(&k)))
+                        .flatten()
+                        .ok_or("The kit is not up to 8 hex digits.")?,
                 ),
                 mlua::Value::Nil => None,
                 _ => return Err("The kit is a hex string."),
@@ -3736,6 +3739,8 @@ fn car_fit_takes_what_car_looks_and_car_looks_give() {
     assert!(fit_args(&t(r#"{1234}"#), None).is_err(), "numbers are not hex strings");
     assert!(fit_args(&t(r#"{kit = 5, parts = {}}"#), None).is_err(), "a kit as a number");
     assert!(fit_args(&t(r#"{kit = "zz", parts = {}}"#), None).is_err(), "a kit that is not hex");
+    assert_eq!(fit_args(&t(r#"{kit = string.rep("a", 1000000), parts = {"5945925"}}"#), None),
+        Err("The kit is not up to 8 hex digits."), "a kit over 10 bytes");
     assert!(fit_args(&t(r#"{parts = "5945925"}"#), None).is_err(), "parts that are not a list");
     assert!(fit_args(&t(r#"{kit = "b15d46ff", "5945925"}"#), None).is_err(), "a kit beside a plain list");
     assert!(fit_args(&t(r#"{kit = "b15d46ff"}"#), Some(&t(r#"{"888559ca"}"#))).is_err(), "a kit and only removals");
