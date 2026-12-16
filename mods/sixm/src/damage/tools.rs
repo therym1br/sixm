@@ -108,6 +108,108 @@ pub(crate) fn act(m: &Mod, v: Option<&View>, action: &str) -> Result<(), &'stati
     run(m, v, action).map(|_| ())
 }
 
+/// Most mod items one `car.fit` call takes, to add and to remove each. A
+/// stock car has about 60 fitted items and a police build up to about 180;
+/// the game's own list holds 256 (`paint_factory::MAX_RAW_MOD_ITEMS`).
+pub(crate) const MAX_FIT_ITEMS: usize = 256;
+
+/// A hash as scripts write it, the way `set_car_looks` and `car_looks` do:
+/// 1 to 8 hex digits, `0x` allowed.
+pub(crate) fn hex_hash(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// The items of a `car.fit` list. Each entry is an item (`{"05945925"}`) or a
+/// `{slot, item}` pair as `car_looks` and `car.looks` give them; only the item
+/// is fitted, the game puts it in its own slot.
+pub(crate) fn fit_items(entries: &[Vec<String>]) -> Result<Vec<u32>, &'static str> {
+    if entries.len() > MAX_FIT_ITEMS {
+        return Err("Too many items.");
+    }
+    entries.iter().map(|e| match e.as_slice() {
+        [item] | [_, item] => hex_hash(item).filter(|h| *h != 0 && *h != u32::MAX).ok_or("A hash is not up to 8 hex digits."),
+        _ => Err("Each part is an item, or a {slot, item} pair."),
+    }).collect()
+}
+
+/// What `car.fit(looks [, remove])` answers a script: how many items were sent
+/// to the game (the native doesn't say whether one took), or why none were. The same rules as `car.repair()`: the driver's
+/// seat of your own car, standing still, in free roam. `remove` goes first, so
+/// a script can swap a livery or light set for another. A `kit` given with the
+/// looks must be this car's own (as `car.looks` and `car_looks` read it);
+/// otherwise nothing is fitted. The game decides what an item does on this
+/// model; an item the model has no slot for is left out by the game itself.
+/// The owner's game then reports the new looks to the server like any change
+/// (up to `MAX_VEHICLE_LOOKS_PARTS`). Nothing is held afterwards.
+pub(crate) fn fit(m: &Mod, v: Option<&View>, kit: Option<u32>, add: &[u32], remove: &[u32]) -> Result<usize, &'static str> {
+    let v = v.ok_or("Not connected to a server.")?;
+    if add.len() > MAX_FIT_ITEMS || remove.len() > MAX_FIT_ITEMS {
+        return Err("Too many items.");
+    }
+    if add.is_empty() && remove.is_empty() {
+        return Err("No items given.");
+    }
+    if !m.native_exists(n::_ADD_MOD_ITEM_TO_VEHICLE) || !m.native_exists(n::_REMOVE_MOD_ITEM_FROM_VEHICLE) {
+        return Err("This game build can't fit parts.");
+    }
+    let who = driver(m, v).ok_or("Stop in the driver's seat of your own car in free roam.")?;
+    let car = who.1;
+    if !float(m, n::GET_ENTITY_SPEED, car).is_some_and(|s| (0.0..=0.5).contains(&s)) {
+        return Err("Stop the car first.");
+    }
+    if let Some(kit) = kit {
+        let own = crate::paint_factory::inspect_mod_comp(car).map(|s| s.kit).ok_or("Couldn't read this car's kit.")?;
+        if own != kit {
+            return Err("Those looks are for another kit (another model or spec).");
+        }
+    }
+    for &item in remove {
+        m.call(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, &Args::new().guid(car).uint(item));
+    }
+    Ok(add.iter()
+        .filter(|&&item| m.call(n::_ADD_MOD_ITEM_TO_VEHICLE, &Args::new().guid(car).uint(item)).is_some())
+        .count())
+}
+
+/// What `car.model()` answers: the 64-bit model of the car you are in (any
+/// seat), as `spawn_car` takes it (16 hex digits), or None when not in one.
+pub(crate) fn model(m: &Mod) -> Option<String> {
+    let car = world::vehicle_of(m, game::player_ped(m)?)?;
+    world::model_of(m, car).filter(|n| *n != 0).map(|n| format!("{n:016x}"))
+}
+
+/// What `car.looks()` answers: the kit and every `(slot, item)` fitted on the
+/// car you are in (any seat), as shared looks carry them (paint and livery
+/// first, up to 256), or None when not in one or this game build can't be
+/// read. Read only.
+pub(crate) fn looks(m: &Mod) -> Option<(u32, Vec<(u32, u32)>)> {
+    let car = world::vehicle_of(m, game::player_ped(m)?)?;
+    if !alive(m, car) { return None; }
+    let snap = crate::paint_factory::inspect_mod_comp(car)?;
+    Some((snap.kit, snap.parts))
+}
+
+#[test]
+fn fit_takes_items_and_pairs_written_as_car_looks_writes_them() {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(hex_hash("c3a1"), Some(0xc3a1));
+    assert_eq!(hex_hash("0x05945925"), Some(0x05945925));
+    assert_eq!(hex_hash(""), None);
+    assert_eq!(hex_hash("123456789"), None, "more than 8 digits");
+    assert_eq!(hex_hash("xyz"), None);
+    assert_eq!(fit_items(&[v(&["5945925"]), v(&["fdb508cb", "c3a1"])]), Ok(vec![0x05945925, 0xc3a1]));
+    assert!(fit_items(&[v(&["0"])]).is_err(), "a zero hash");
+    assert!(fit_items(&[v(&["ffffffff"])]).is_err(), "an all-ones hash");
+    assert!(fit_items(&[v(&["1", "2", "3"])]).is_err(), "three hashes");
+    assert!(fit_items(&[v(&[])]).is_err(), "an empty entry");
+    assert!(fit_items(&vec![v(&["1"]); MAX_FIT_ITEMS + 1]).is_err(), "too many");
+    assert_eq!(fit_items(&vec![v(&["1"]); MAX_FIT_ITEMS]).map(|i| i.len()), Ok(MAX_FIT_ITEMS));
+}
+
 /// Full body health and no broken window or door: nothing to repair.
 fn undamaged(body: f32, parts: u32) -> bool {
     body >= 0.999 && parts == 0

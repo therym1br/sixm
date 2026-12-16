@@ -3577,6 +3577,44 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         })
     })?;
     car_door_functions(vm, shared, m)?;
+    {
+        let (shared, m) = (shared.clone(), m.clone());
+        // `car.fit(looks [, remove])`: true and how many items were sent to the game,
+        // or false and why. `looks` is a list of parts, or `{kit?, parts}` as
+        // `car.looks()` and the server's `car_looks` give it.
+        vm.function("car", "fit", move |lua, (looks, remove): (mlua::Table, Option<mlua::Table>)| {
+            let answer = fit_args(&looks, remove.as_ref()).and_then(|(kit, add, remove)| {
+                let sh = shared.borrow();
+                crate::damage::tools::fit(&m, sh.view.as_ref(), kit, &add, &remove)
+            });
+            Ok(match answer {
+                Ok(n) => (true, mlua::Value::Integer(n as i64)),
+                Err(why) => (false, mlua::Value::String(lua.create_string(why)?)),
+            })
+        })?;
+    }
+    {
+        let m = m.clone();
+        // `car.looks()`: `{kit, parts = {{slot, item}, ...}}` in hex, the shape
+        // `set_car_looks` takes, or nil.
+        vm.function("car", "looks", move |lua, ()| {
+            let Some((kit, parts)) = crate::damage::tools::looks(&m) else {
+                return Ok(mlua::Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.set("kit", format!("{kit:x}"))?;
+            let list = lua.create_table()?;
+            for (slot, item) in parts {
+                list.push(lua.create_sequence_from([format!("{slot:x}"), format!("{item:x}")])?)?;
+            }
+            t.set("parts", list)?;
+            Ok(mlua::Value::Table(t))
+        })?;
+    }
+    {
+        let m = m.clone();
+        vm.function("car", "model", move |_, ()| Ok(crate::damage::tools::model(&m)))?;
+    }
     let m = m.clone();
     vm.function("car", "health", move |lua, ()| {
         let Some((body, parts)) = crate::damage::tools::health(&m) else {
@@ -3618,6 +3656,68 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
         }
         Ok(Some(t))
     })
+}
+
+/// `car.fit`'s arguments: an optional kit and the items to add and remove.
+/// A list entry is a hex string (an item) or a `{slot, item}` pair.
+fn fit_args(looks: &mlua::Table, remove: Option<&mlua::Table>) -> Result<(Option<u32>, Vec<u32>, Vec<u32>), &'static str> {
+    let entries = |list: &mlua::Table| -> Result<Vec<Vec<String>>, &'static str> {
+        let bad = "Each part is a hex string or a {slot, item} pair of hex strings.";
+        if list.raw_len() > crate::damage::tools::MAX_FIT_ITEMS {
+            return Err("Too many items.");
+        }
+        list.clone().sequence_values::<mlua::Value>().map(|v| match v.map_err(|_| bad)? {
+            mlua::Value::String(s) => Ok(vec![s.to_str().map_err(|_| bad)?.to_string()]),
+            mlua::Value::Table(t) => t.sequence_values::<mlua::Value>().map(|v| match v {
+                Ok(mlua::Value::String(s)) => s.to_str().map(|s| s.to_string()).map_err(|_| bad),
+                _ => Err(bad),
+            }).collect(),
+            _ => Err(bad),
+        }).collect()
+    };
+    let (kit, add) = match looks.raw_get::<mlua::Value>("parts").map_err(|_| "Give a list of parts.")? {
+        mlua::Value::Table(parts) => {
+            let kit = match looks.raw_get::<mlua::Value>("kit").map_err(|_| "The kit is a hex string.")? {
+                mlua::Value::String(k) => Some(
+                    k.to_str().ok().and_then(|k| crate::damage::tools::hex_hash(&k)).ok_or("The kit is not up to 8 hex digits.")?,
+                ),
+                mlua::Value::Nil => None,
+                _ => return Err("The kit is a hex string."),
+            };
+            (kit, entries(&parts)?)
+        }
+        mlua::Value::Nil => {
+            // A kit that is not checked would let the items go on any car.
+            if !matches!(looks.raw_get::<mlua::Value>("kit"), Ok(mlua::Value::Nil)) {
+                return Err("A kit goes with parts: {kit = ..., parts = {...}}.");
+            }
+            (None, entries(looks)?)
+        }
+        _ => return Err("Give a list of parts."),
+    };
+    let add = crate::damage::tools::fit_items(&add)?;
+    let remove = match remove { Some(r) => crate::damage::tools::fit_items(&entries(r)?)?, None => Vec::new() };
+    Ok((kit, add, remove))
+}
+
+#[test]
+fn car_fit_takes_what_car_looks_and_car_looks_give() {
+    let lua = mlua::Lua::new();
+    let t = |code: &str| lua.load(code).eval::<mlua::Table>().unwrap();
+    // A plain list of items, and a list to remove first.
+    assert_eq!(fit_args(&t(r#"{"5945925", "0x2345c806"}"#), Some(&t(r#"{"888559ca"}"#))),
+        Ok((None, vec![0x05945925, 0x2345c806], vec![0x888559ca])));
+    // `car_looks` / `car.looks()` shape: kit and {slot, item} pairs, hex as `{:x}` writes it.
+    assert_eq!(fit_args(&t(r#"{kit = "b15d46ff", parts = {{"805d8f10", "5945925"}, {"fdb508cb", "c3a1"}}}"#), None),
+        Ok((Some(0xb15d46ff), vec![0x05945925, 0xc3a1], vec![])));
+    assert!(fit_args(&t(r#"{1234}"#), None).is_err(), "numbers are not hex strings");
+    assert!(fit_args(&t(r#"{kit = 5, parts = {}}"#), None).is_err(), "a kit as a number");
+    assert!(fit_args(&t(r#"{kit = "zz", parts = {}}"#), None).is_err(), "a kit that is not hex");
+    assert!(fit_args(&t(r#"{parts = "5945925"}"#), None).is_err(), "parts that are not a list");
+    assert!(fit_args(&t(r#"{kit = "b15d46ff", "5945925"}"#), None).is_err(), "a kit beside a plain list");
+    assert!(fit_args(&t(r#"{kit = "b15d46ff"}"#), Some(&t(r#"{"888559ca"}"#))).is_err(), "a kit and only removals");
+    assert!(fit_args(&t(r#"{{"1", "2", "3"}}"#), None).is_err(), "three hashes in one part");
+    assert!(fit_args(&t(r#"{{"805d8f10", 5945925}}"#), None).is_err(), "a number in a pair");
 }
 
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
