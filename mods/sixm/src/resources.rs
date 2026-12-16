@@ -3663,6 +3663,13 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
 fn fit_args(looks: &mlua::Table, remove: Option<&mlua::Table>) -> Result<(Option<u32>, Vec<u32>, Vec<u32>), &'static str> {
     let entries = |list: &mlua::Table| -> Result<Vec<Vec<String>>, &'static str> {
         let bad = "Each part is a hex string or a {slot, item} pair of hex strings.";
+        // Length first: a table can hold one huge string 256 times over.
+        let hash = |s: &mlua::String| -> Result<String, &'static str> {
+            if s.as_bytes().len() > "0x00000000".len() {
+                return Err(bad);
+            }
+            Ok(s.to_str().map_err(|_| bad)?.to_string())
+        };
         if list.raw_len() > crate::damage::tools::MAX_FIT_ITEMS {
             return Err("Too many items.");
         }
@@ -3672,12 +3679,12 @@ fn fit_args(looks: &mlua::Table, remove: Option<&mlua::Table>) -> Result<(Option
                 return Err("Too many items.");
             }
             out.push(match v.map_err(|_| bad)? {
-                mlua::Value::String(s) => vec![s.to_str().map_err(|_| bad)?.to_string()],
+                mlua::Value::String(s) => vec![hash(&s)?],
                 mlua::Value::Table(t) => {
                     let mut part = Vec::with_capacity(2);
                     for v in t.sequence_values::<mlua::Value>() {
                         match v {
-                            Ok(mlua::Value::String(s)) if part.len() < 2 => part.push(s.to_str().map_err(|_| bad)?.to_string()),
+                            Ok(mlua::Value::String(s)) if part.len() < 2 => part.push(hash(&s)?),
                             _ => return Err(bad),
                         }
                     }
@@ -3735,6 +3742,10 @@ fn car_fit_takes_what_car_looks_and_car_looks_give() {
     assert!(fit_args(&t(r#"{{"1", "2", "3"}}"#), None).is_err(), "three hashes in one part");
     assert!(fit_args(&t(r#"{{"805d8f10", 5945925}}"#), None).is_err(), "a number in a pair");
     assert!(fit_args(&t(r#"{{}}"#), None).is_err(), "an empty part");
+    let long = "Each part is a hex string or a {slot, item} pair of hex strings.";
+    assert_eq!(fit_args(&t(r#"{"0x123456789"}"#), None), Err(long), "an item over 10 bytes");
+    assert_eq!(fit_args(&t(r#"{{string.rep("a", 1000000), "5945925"}}"#), None), Err(long), "a slot over 10 bytes");
+    assert_eq!(fit_args(&t(r#"{"5945925"}"#), Some(&t(r#"{string.rep("a", 1000000)}"#))), Err(long), "a removal over 10 bytes");
     assert!(fit_args(&t(r#"(function() local l = {} for i = 1, 257 do l[i] = "1" end return l end)()"#), None).is_err(), "more than 256 parts");
 }
 

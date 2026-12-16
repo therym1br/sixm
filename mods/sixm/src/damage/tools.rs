@@ -167,12 +167,24 @@ pub(crate) fn fit(m: &Mod, v: Option<&View>, kit: Option<u32>, add: &[u32], remo
             return Err("Those looks are for another kit (another model or spec).");
         }
     }
-    for &item in remove {
-        m.call(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, &Args::new().guid(car).uint(item));
-    }
-    Ok(add.iter()
-        .filter(|&&item| m.call(n::_ADD_MOD_ITEM_TO_VEHICLE, &Args::new().guid(car).uint(item)).is_some())
-        .count())
+    Ok(send_items(add, remove, |native, item| m.call(native, &Args::new().guid(car).uint(item)).is_some()))
+}
+
+/// Sends the removals, then the additions, and counts the calls that went out.
+fn send_items(add: &[u32], remove: &[u32], mut call: impl FnMut(u64, u32) -> bool) -> usize {
+    let removed = remove.iter().filter(|&&item| call(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, item)).count();
+    let added = add.iter().filter(|&&item| call(n::_ADD_MOD_ITEM_TO_VEHICLE, item)).count();
+    removed + added
+}
+
+#[test]
+fn a_fit_counts_removals_and_additions_that_were_sent() {
+    assert_eq!(send_items(&[], &[1, 2], |_, _| true), 2, "remove only");
+    let mut sent = Vec::new();
+    assert_eq!(send_items(&[3], &[1, 2], |native, item| { sent.push((native, item)); true }), 3, "mixed");
+    assert_eq!(sent, [(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, 1), (n::_REMOVE_MOD_ITEM_FROM_VEHICLE, 2), (n::_ADD_MOD_ITEM_TO_VEHICLE, 3)], "removals go first");
+    assert_eq!(send_items(&[3], &[1], |_, item| item == 3), 1, "one not sent");
+    assert_eq!(send_items(&[3], &[1], |_, _| false), 0, "nothing sent");
 }
 
 /// What `car.model()` answers: the 64-bit model of the car you are in (any
