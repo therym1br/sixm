@@ -162,7 +162,7 @@ pub(crate) fn fit(m: &Mod, v: Option<&View>, kit: Option<u32>, add: &[u32], remo
         return Err("Stop the car first.");
     }
     if let Some(kit) = kit {
-        let own = crate::paint_factory::inspect_mod_comp(car).map(|s| s.kit).ok_or("Couldn't read this car's kit.")?;
+        let own = crate::paint_factory::inspect_mod_comp(car).and_then(readable).ok_or("Couldn't read this car's kit.")?.kit;
         if own != kit {
             return Err("Those looks are for another kit (another model or spec).");
         }
@@ -189,8 +189,33 @@ pub(crate) fn model(m: &Mod) -> Option<String> {
 pub(crate) fn looks(m: &Mod) -> Option<(u32, Vec<(u32, u32)>)> {
     let car = world::vehicle_of(m, game::player_ped(m)?)?;
     if !alive(m, car) { return None; }
-    let snap = crate::paint_factory::inspect_mod_comp(car)?;
+    let snap = readable(crate::paint_factory::inspect_mod_comp(car)?)?;
     Some((snap.kit, snap.parts))
+}
+
+/// A snapshot that is really this car's looks. `inspect_mod_comp` answers with
+/// a placeholder (kit 0, no items) for a vehicle class it doesn't read and for
+/// a car with no mod component: that is neither looks to hand to a script nor
+/// a kit to check against.
+fn readable(snap: crate::paint_factory::ModCompSnapshot) -> Option<crate::paint_factory::ModCompSnapshot> {
+    (snap.road_or_bike && snap.comp != 0).then_some(snap)
+}
+
+#[test]
+fn a_placeholder_is_not_looks_or_a_kit() {
+    let snap = |road_or_bike, comp, kit| crate::paint_factory::ModCompSnapshot {
+        road_or_bike,
+        has_draw_handler: true,
+        comp,
+        kit,
+        preset: 0,
+        parts: Vec::new(),
+        parts_complete: true,
+    };
+    assert!(readable(snap(false, 0, 0)).is_none(), "a class that isn't read");
+    assert!(readable(snap(true, 0, 0)).is_none(), "no mod component");
+    assert!(readable(snap(false, 0x20000, 0xb15d46ff)).is_none(), "unsupported, whatever else it says");
+    assert_eq!(readable(snap(true, 0x20000, 0xb15d46ff)).map(|s| s.kit), Some(0xb15d46ff));
 }
 
 #[test]

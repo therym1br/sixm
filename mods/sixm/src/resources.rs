@@ -3666,14 +3666,30 @@ fn fit_args(looks: &mlua::Table, remove: Option<&mlua::Table>) -> Result<(Option
         if list.raw_len() > crate::damage::tools::MAX_FIT_ITEMS {
             return Err("Too many items.");
         }
-        list.clone().sequence_values::<mlua::Value>().map(|v| match v.map_err(|_| bad)? {
-            mlua::Value::String(s) => Ok(vec![s.to_str().map_err(|_| bad)?.to_string()]),
-            mlua::Value::Table(t) => t.sequence_values::<mlua::Value>().map(|v| match v {
-                Ok(mlua::Value::String(s)) => s.to_str().map(|s| s.to_string()).map_err(|_| bad),
-                _ => Err(bad),
-            }).collect(),
-            _ => Err(bad),
-        }).collect()
+        let mut out = Vec::new();
+        for v in list.clone().sequence_values::<mlua::Value>() {
+            if out.len() == crate::damage::tools::MAX_FIT_ITEMS {
+                return Err("Too many items.");
+            }
+            out.push(match v.map_err(|_| bad)? {
+                mlua::Value::String(s) => vec![s.to_str().map_err(|_| bad)?.to_string()],
+                mlua::Value::Table(t) => {
+                    let mut part = Vec::with_capacity(2);
+                    for v in t.sequence_values::<mlua::Value>() {
+                        match v {
+                            Ok(mlua::Value::String(s)) if part.len() < 2 => part.push(s.to_str().map_err(|_| bad)?.to_string()),
+                            _ => return Err(bad),
+                        }
+                    }
+                    if part.is_empty() {
+                        return Err(bad);
+                    }
+                    part
+                }
+                _ => return Err(bad),
+            });
+        }
+        Ok(out)
     };
     let (kit, add) = match looks.raw_get::<mlua::Value>("parts").map_err(|_| "Give a list of parts.")? {
         mlua::Value::Table(parts) => {
@@ -3718,6 +3734,8 @@ fn car_fit_takes_what_car_looks_and_car_looks_give() {
     assert!(fit_args(&t(r#"{kit = "b15d46ff"}"#), Some(&t(r#"{"888559ca"}"#))).is_err(), "a kit and only removals");
     assert!(fit_args(&t(r#"{{"1", "2", "3"}}"#), None).is_err(), "three hashes in one part");
     assert!(fit_args(&t(r#"{{"805d8f10", 5945925}}"#), None).is_err(), "a number in a pair");
+    assert!(fit_args(&t(r#"{{}}"#), None).is_err(), "an empty part");
+    assert!(fit_args(&t(r#"(function() local l = {} for i = 1, 257 do l[i] = "1" end return l end)()"#), None).is_err(), "more than 256 parts");
 }
 
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
