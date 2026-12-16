@@ -138,7 +138,8 @@ pub(crate) fn fit_items(entries: &[Vec<String>]) -> Result<Vec<u32>, &'static st
 
 /// What `car.fit(looks [, remove])` answers a script: how many items, removals
 /// and additions together, were sent to the game (the native doesn't say
-/// whether one took), or why none were. The same rules as `car.repair()`: the
+/// whether one took), or why none were, also when every call was refused.
+/// The same rules as `car.repair()`: the
 /// driver's seat of your own car, standing still, in free roam. `remove` goes first, so
 /// a script can swap a livery or light set for another. A `kit` given with the
 /// looks must be this car's own (as `car.looks` and `car_looks` read it);
@@ -168,24 +169,29 @@ pub(crate) fn fit(m: &Mod, v: Option<&View>, kit: Option<u32>, add: &[u32], remo
             return Err("Those looks are for another kit (another model or spec).");
         }
     }
-    Ok(send_items(add, remove, |native, item| m.call(native, &Args::new().guid(car).uint(item)).is_some()))
+    send_items(add, remove, |native, item| m.call(native, &Args::new().guid(car).uint(item)).is_some())
 }
 
 /// Sends the removals, then the additions, and counts the calls that went out.
-fn send_items(add: &[u32], remove: &[u32], mut call: impl FnMut(u64, u32) -> bool) -> usize {
+/// None going out, for a list that wasn't empty, is an error, not a count of 0.
+pub(crate) fn send_items(add: &[u32], remove: &[u32], mut call: impl FnMut(u64, u32) -> bool) -> Result<usize, &'static str> {
     let removed = remove.iter().filter(|&&item| call(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, item)).count();
     let added = add.iter().filter(|&&item| call(n::_ADD_MOD_ITEM_TO_VEHICLE, item)).count();
-    removed + added
+    match removed + added {
+        0 if !(add.is_empty() && remove.is_empty()) => Err("Nothing could be sent."),
+        sent => Ok(sent),
+    }
 }
 
 #[test]
 fn a_fit_counts_removals_and_additions_that_were_sent() {
-    assert_eq!(send_items(&[], &[1, 2], |_, _| true), 2, "remove only");
+    assert_eq!(send_items(&[], &[1, 2], |_, _| true), Ok(2), "remove only");
     let mut sent = Vec::new();
-    assert_eq!(send_items(&[3], &[1, 2], |native, item| { sent.push((native, item)); true }), 3, "mixed");
+    assert_eq!(send_items(&[3], &[1, 2], |native, item| { sent.push((native, item)); true }), Ok(3), "mixed");
     assert_eq!(sent, [(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, 1), (n::_REMOVE_MOD_ITEM_FROM_VEHICLE, 2), (n::_ADD_MOD_ITEM_TO_VEHICLE, 3)], "removals go first");
-    assert_eq!(send_items(&[3], &[1], |_, item| item == 3), 1, "one not sent");
-    assert_eq!(send_items(&[3], &[1], |_, _| false), 0, "nothing sent");
+    assert_eq!(send_items(&[3], &[1], |_, item| item == 3), Ok(1), "one not sent");
+    assert_eq!(send_items(&[3], &[1], |_, _| false), Err("Nothing could be sent."), "nothing sent");
+    assert_eq!(send_items(&[], &[1], |_, _| false), Err("Nothing could be sent."), "a removal not sent");
 }
 
 /// What `car.model()` answers: the 64-bit model of the car you are in (any

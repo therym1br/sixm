@@ -3587,10 +3587,7 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
                 let sh = shared.borrow();
                 crate::damage::tools::fit(&m, sh.view.as_ref(), kit, &add, &remove)
             });
-            Ok(match answer {
-                Ok(n) => (true, mlua::Value::Integer(n as i64)),
-                Err(why) => (false, mlua::Value::String(lua.create_string(why)?)),
-            })
+            fit_answer(lua, answer)
         })?;
     }
     {
@@ -3655,6 +3652,15 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
             t.set(i + 1, name)?;
         }
         Ok(Some(t))
+    })
+}
+
+/// What a script receives from `car.fit`: `true` and how many items were sent,
+/// or `false` and why (nothing at all could be sent is a why, not `true, 0`).
+fn fit_answer(lua: &mlua::Lua, answer: Result<usize, &'static str>) -> mlua::Result<(bool, mlua::Value)> {
+    Ok(match answer {
+        Ok(n) => (true, mlua::Value::Integer(n as i64)),
+        Err(why) => (false, mlua::Value::String(lua.create_string(why)?)),
     })
 }
 
@@ -3752,6 +3758,37 @@ fn car_fit_takes_what_car_looks_and_car_looks_give() {
     assert_eq!(fit_args(&t(r#"{{string.rep("a", 1000000), "5945925"}}"#), None), Err(long), "a slot over 10 bytes");
     assert_eq!(fit_args(&t(r#"{"5945925"}"#), Some(&t(r#"{string.rep("a", 1000000)}"#))), Err(long), "a removal over 10 bytes");
     assert!(fit_args(&t(r#"(function() local l = {} for i = 1, 257 do l[i] = "1" end return l end)()"#), None).is_err(), "more than 256 parts");
+}
+
+#[test]
+fn a_script_gets_false_and_why_when_car_fit_could_send_nothing() {
+    // `car.fit`'s own path after the car checks: its arguments, the calls (here
+    // refused or let through as `sent` says), and the answer handed to Lua.
+    let lua = mlua::Lua::new();
+    let fit = lua.create_function(|lua, (looks, remove, sent): (mlua::Table, Option<mlua::Table>, String)| {
+        let answer = fit_args(&looks, remove.as_ref()).and_then(|(_, add, remove)| {
+            crate::damage::tools::send_items(&add, &remove, |_, item| match sent.as_str() {
+                "all" => true,
+                "none" => false,
+                _ => item == 0x05945925,
+            })
+        });
+        fit_answer(lua, answer)
+    }).unwrap();
+    lua.globals().set("fit", fit).unwrap();
+    lua.load(r#"
+        local ok, why = fit({"5945925", "c3a1"}, {"888559ca"}, "none")
+        assert(ok == false and why == "Nothing could be sent.", "every call refused: " .. tostring(ok) .. " " .. tostring(why))
+        ok, why = fit({"5945925"}, nil, "none")
+        assert(ok == false and why == "Nothing could be sent.", "one item, refused")
+        local n
+        ok, n = fit({"5945925", "c3a1"}, {"888559ca"}, "all")
+        assert(ok == true and n == 3, "all sent: " .. tostring(n))
+        ok, n = fit({"5945925", "c3a1"}, nil, "some")
+        assert(ok == true and n == 1, "one of two sent: " .. tostring(n))
+        ok, why = fit({"zz"}, nil, "all")
+        assert(ok == false and type(why) == "string", "bad looks are still false and why")
+    "#).exec().unwrap();
 }
 
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
