@@ -8609,7 +8609,10 @@ mod map_icon_api_tests {
             encoder.write_header().unwrap().write_image_data(&[255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
         }
         let files = BTreeMap::from([("icons/test.png".into(), base64::engine::general_purpose::STANDARD.encode(bytes))]);
-        let vm = Vm::new("map-api-register-test", Limits::CLIENT, |_| {}).unwrap();
+        // Converting a picture takes about 0.6 ms in a release build and 50 ms in a
+        // debug one, which can pass the client limit (100 ms) on a busy machine.
+        let slow_ok = Limits { per_call: std::time::Duration::from_secs(10), ..Limits::CLIENT };
+        let vm = Vm::new("map-api-register-test", slow_ok, |_| {}).unwrap();
         map_icon(&vm, files, true).unwrap();
         vm.load("test", r#"
             local icon, why = map.icon("test", "icons/test.png")

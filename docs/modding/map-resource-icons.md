@@ -13,7 +13,7 @@ map.marks({{
 
 Only files in the calling resource are accepted. PNGs are limited to
 300 KiB and 256 pixels per side. Each resource can register up to eight
-icons; the client has 16 spare slots in total. Icons are converted when
+icons; the client has 10 spare slots in total. Icons are converted when
 registered and are restored when the resource stops. Reusing a name with
 different PNG bytes requires removing it first with `map.icon(name, nil)`.
 

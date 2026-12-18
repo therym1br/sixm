@@ -20,19 +20,19 @@ const DICTIONARY: &str = "blips";
 /// Sprites `blips` has that the map does not show in multiplayer (the
 /// story's temperament faces, a debug overlay and an arcade game's arrow):
 /// one each for a resource's own pictures, at most this many in all.
-pub(crate) const SPARE: [&str; 16] = [
+///
+/// Only sprites seen drawing a replaced picture on the pause map are listed
+/// (checked in the game, 18 Dec 2026). Six more of the dictionary's
+/// temperament faces (`positive`, `small_positive`, `very_positive`,
+/// `negative`, `very_negative`, `inc_irredeemable`) took a picture without
+/// error but were not drawn, so they are left out.
+pub(crate) const SPARE: [&str; 10] = [
     "blip_emoji_temperament_01",
     "blip_emoji_temperament_02",
     "blip_emoji_temperament_03",
     "blip_emoji_temperament_04",
     "blip_emoji_temperament_05",
-    "blip_emoji_temperament_positive",
-    "blip_emoji_temperament_small_positive",
-    "blip_emoji_temperament_very_positive",
-    "blip_emoji_temperament_negative",
-    "blip_emoji_temperament_very_negative",
     "blip_emoji_temperament_irredeemable",
-    "blip_emoji_temperament_inc_irredeemable",
     "blip_emoji_temperament_crack_01",
     "blip_emoji_temperament_crack_02",
     "blip_overlay_debug",
