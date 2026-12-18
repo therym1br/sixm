@@ -228,7 +228,7 @@ extern "C" fn api_bare_content(on: bool) {
 /// loaded mod is asked (none hold the mods' lock while they run).
 pub(crate) fn script_may_start(hash: u32) -> bool {
     let filters: Vec<(u32, ScriptStartFn, usize)> =
-        mods().loaded.iter().flat_map(|l| l.script_filters.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
+        mods().loaded.iter().filter(|l| !l.stopping).flat_map(|l| l.script_filters.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
     let mut allowed = true;
     for (id, f, user) in filters {
         match as_mod(id, || f(hash, user as *mut c_void)) {
@@ -971,7 +971,7 @@ fn run_command(id: &str, line: &str) {
             ok("shown for 5 s");
         }
         other => {
-            let found = mods().loaded.iter().find_map(|l| {
+            let found = mods().loaded.iter().filter(|l| !l.stopping).find_map(|l| {
                 l.commands.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(other)).map(|(_, f, u)| (l.id, *f, *u))
             });
             let Some((mod_id, f, user)) = found else {

@@ -19,8 +19,9 @@
 //! own sprite, whoever has the spare sprite next. The picture is made on a
 //! worker thread; its place is reserved when `map.icon` is called.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -176,6 +177,7 @@ struct Job {
 struct Pool {
     tx: Option<SyncSender<Job>>,
     thread: Option<JoinHandle<()>>,
+    canceled: Option<Arc<AtomicBool>>,
     /// Closed for good: nothing is started again.
     closed: bool,
 }
@@ -185,6 +187,7 @@ impl Pool {
         Pool {
             tx: None,
             thread: None,
+            canceled: None,
             closed: false,
         }
     }
@@ -196,28 +199,45 @@ impl Pool {
         }
         if self.tx.is_none() {
             let (tx, rx) = sync_channel::<Job>(SPARE.len());
+            let canceled = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&canceled);
             let thread = std::thread::Builder::new()
                 .name("map-icons".into())
                 .spawn(move || {
                     for job in rx {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         run(job);
                     }
                 })
                 .map_err(|_| ())?;
+            self.canceled = Some(canceled);
             self.tx = Some(tx);
             self.thread = Some(thread);
         }
         self.tx.as_ref().ok_or(())?.try_send(job).map_err(|_| ())
     }
 
-    /// Closes the queue and waits for the worker: what was queued is made
-    /// first, and the thread has returned when this does.
-    fn shutdown(&mut self) {
+    /// Discard queued work. The active conversion may still be running.
+    fn stop(&mut self) {
         self.closed = true;
+        if let Some(stop) = &self.canceled {
+            stop.store(true, Ordering::Release);
+        }
         self.tx = None;
+    }
+
+    /// Join only after the worker has returned, keeping the DLL loaded until then.
+    fn reap(&mut self) -> bool {
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return false;
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.canceled = None;
+        true
     }
 }
 
@@ -392,7 +412,7 @@ fn release_all_with(mut run: impl FnMut(&Restoring) -> crate::game_picture::Rest
 /// joined. A restore the title still refuses is kept, with its receipt, and
 /// logged; it is the number returned.
 pub(crate) fn finish(m: &crate::Mod) -> usize {
-    let left = finish_with(restore_in_game, FINISH_TRIES, FINISH_WAIT);
+    let left = finish_with(restore_in_game, 1, Duration::ZERO);
     if left > 0 {
         m.log(&format!(
             "map icons: {left} game picture(s) could not be put back before unloading; \
@@ -401,9 +421,6 @@ pub(crate) fn finish(m: &crate::Mod) -> usize {
     }
     left
 }
-
-const FINISH_TRIES: usize = 5;
-const FINISH_WAIT: Duration = Duration::from_millis(20);
 
 fn finish_with(
     mut run: impl FnMut(&Restoring) -> crate::game_picture::Restore,
@@ -419,7 +436,7 @@ fn finish_with(
         settle(None, &mut run);
     }
     // After the pictures: nothing the worker still holds can add to them.
-    pool().shutdown();
+    pool().stop();
     icons().restoring.len()
 }
 
@@ -427,7 +444,8 @@ fn finish_with(
 /// Keep this instance and its receipts alive until every restore is settled.
 pub(crate) fn can_unload() -> bool {
     settle(None, restore_in_game);
-    icons().restoring.is_empty()
+    let worker_done = pool().reap();
+    worker_done && icons().restoring.is_empty()
 }
 
 /// Lets these registrations go: their handles are refused from now on, and
@@ -573,22 +591,92 @@ mod tests {
         RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    static QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static CONTINUE: AtomicBool = AtomicBool::new(false);
+
+    fn hold_worker(job: Job) {
+        if job.id == 0 {
+            STARTED.store(true, Ordering::Release);
+            while !CONTINUE.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        } else {
+            QUEUED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn stop_cancels_queued_jobs_without_waiting_for_active_work() {
+        let mut pool = Pool::new();
+        let before = QUEUED.load(Ordering::SeqCst);
+        pool.submit(
+            hold_worker,
+            Job {
+                id: 0,
+                png: Vec::new(),
+            },
+        )
+        .unwrap();
+        while !STARTED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        for id in 1..4 {
+            pool.submit(
+                hold_worker,
+                Job {
+                    id,
+                    png: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        pool.stop();
+        let pending = !pool.reap();
+        CONTINUE.store(true, Ordering::Release);
+        while !pool.reap() {
+            std::thread::yield_now();
+        }
+        assert!(pending, "active work keeps the DLL loaded");
+        assert_eq!(
+            QUEUED.load(Ordering::SeqCst),
+            before,
+            "queued work was canceled"
+        );
+    }
+
     #[test]
     fn the_worker_is_closed_and_joined_and_not_started_again() {
         let mut pool = Pool::new();
         let before = RAN.load(std::sync::atomic::Ordering::SeqCst);
         for id in 0..3 {
-            pool.submit(count, Job { id, png: Vec::new() }).unwrap();
+            pool.submit(
+                count,
+                Job {
+                    id,
+                    png: Vec::new(),
+                },
+            )
+            .unwrap();
         }
-        pool.shutdown();
-        assert!(pool.thread.is_none() && pool.tx.is_none(), "nothing is left running");
-        assert_eq!(
-            RAN.load(std::sync::atomic::Ordering::SeqCst) - before,
-            3,
-            "what was queued is made before the thread returns"
-        );
+        pool.stop();
+        while !pool.reap() {
+            std::thread::yield_now();
+        }
         assert!(
-            pool.submit(count, Job { id: 9, png: Vec::new() }).is_err(),
+            pool.thread.is_none() && pool.tx.is_none(),
+            "nothing is left running"
+        );
+        assert!(RAN.load(std::sync::atomic::Ordering::SeqCst) - before <= 3);
+        assert!(
+            pool.submit(
+                count,
+                Job {
+                    id: 9,
+                    png: Vec::new()
+                }
+            )
+            .is_err(),
             "no new worker after the final unload"
         );
         assert!(pool.thread.is_none());
@@ -599,7 +687,10 @@ mod tests {
             owner: owner.into(),
             spare,
             hash: hash_of(spare),
-            place: crate::game_picture::Place { dictionary: 1, at: 8 },
+            place: crate::game_picture::Place {
+                dictionary: 1,
+                at: 8,
+            },
             old: 11,
             ours,
         }
@@ -643,7 +734,10 @@ mod tests {
         {
             let icons = icons();
             let r = icons.restoring.iter().find(|r| r.owner == "refused-test");
-            assert!(r.is_some_and(|r| r.ours == 888 && r.old == 11), "receipt kept");
+            assert!(
+                r.is_some_and(|r| r.ours == 888 && r.old == 11),
+                "receipt kept"
+            );
             assert!(taken(&icons).contains(&4), "sprite still reserved");
         }
         settle(Some("refused-test"), |_| Restore::Retired);
