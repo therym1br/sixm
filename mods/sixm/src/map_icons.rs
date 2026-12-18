@@ -423,6 +423,13 @@ fn finish_with(
     icons().restoring.len()
 }
 
+/// Called by the host after unload callbacks, before releasing the DLL.
+/// Keep this instance and its receipts alive until every restore is settled.
+pub(crate) fn can_unload() -> bool {
+    settle(None, restore_in_game);
+    icons().restoring.is_empty()
+}
+
 /// Lets these registrations go: their handles are refused from now on, and
 /// each one that took a game picture keeps its sprite reserved until the
 /// game's picture is back. True when some did.

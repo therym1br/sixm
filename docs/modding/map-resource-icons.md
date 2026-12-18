@@ -45,3 +45,8 @@ Handles are opaque, local to one client and owned by the registering resource.
 Keep and pass the returned string unchanged. Send the icon name and pin data
 to other clients, which register their own copy. Native sprite names and hashes
 remain supported. Removed handles never become native sprite hashes.
+
+On the FasterMP host bridge, unloading waits if the game still holds a
+custom texture. A later unload attempt retries the restore. The stopped
+mod stays loaded until the receipt can be released. Other loaders must
+support the optional `larp_mod_can_unload` export to provide this protection.

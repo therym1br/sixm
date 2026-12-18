@@ -67,6 +67,7 @@ struct Loaded {
     module: usize,
     ticks: Vec<(TickFn, usize)>,
     unloads: Vec<(TickFn, usize)>,
+    stopping: bool,
     commands: Vec<(String, CommandFn, usize)>,
     script_filters: Vec<(ScriptStartFn, usize)>,
     /// Whether the mod asked for the bare content.
@@ -485,6 +486,7 @@ fn load(file: &Path) -> bool {
             module: module as usize,
             ticks: Vec::new(),
             unloads: Vec::new(),
+            stopping: false,
             commands: Vec::new(),
             script_filters: Vec::new(),
             bare: false,
@@ -516,9 +518,33 @@ fn load(file: &Path) -> bool {
 /// mod's running).
 fn unload(id: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::FreeLibrary;
-    let unloads = mods().loaded.iter().find(|l| l.id == id).map(|l| l.unloads.clone())?;
+    let unloads = {
+        let mut m = mods();
+        let loaded = m.loaded.iter_mut().find(|l| l.id == id)?;
+        if loaded.stopping {
+            Vec::new()
+        } else {
+            loaded.stopping = true;
+            loaded.unloads.clone()
+        }
+    };
     for (f, user) in unloads {
         let _ = as_mod(id, || f(user as *mut c_void));
+    }
+    // Optional for older mods. Keep the DLL and its state until it releases
+    // game-owned references. Never run unload callbacks a second time.
+    let module = mods().loaded.iter().find(|l| l.id == id)?.module;
+    let check = unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            module as _, c"larp_mod_can_unload".as_ptr().cast()
+        )
+    };
+    if let Some(check) = check {
+        let check: extern "C" fn() -> bool = unsafe { std::mem::transmute(check) };
+        if !check() {
+            tracing::warn!("mods: unload deferred until game references are released");
+            return None;
+        }
     }
     let gone = {
         let mut m = mods();
@@ -702,7 +728,7 @@ fn run_tick() {
         }
     }
     let ticks: Vec<(u32, TickFn, usize)> =
-        mods().loaded.iter().flat_map(|l| l.ticks.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
+        mods().loaded.iter().filter(|l| !l.stopping).flat_map(|l| l.ticks.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
     for (id, f, user) in ticks {
         if as_mod(id, || f(user as *mut c_void)).is_err() {
             tracing::warn!("mods: a tick of mod #{id} panicked");

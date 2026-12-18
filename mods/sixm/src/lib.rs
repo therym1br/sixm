@@ -218,6 +218,12 @@ mod game_notice;
 mod unload_release;
 mod leftovers;
 
+/// The host may retry unloading when the game has accepted all texture restores.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_mod_can_unload() -> bool {
+    map_icons::can_unload()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_mod_main(api: &'static larp_mod_api::Api) {
     let provider = api.log as *const ();
