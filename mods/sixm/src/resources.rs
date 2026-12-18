@@ -8569,3 +8569,69 @@ fn a_death_tells_the_player_and_the_killer_only_when_named() {
     assert_eq!(death, serde_json::json!({"weapon": 0}));
     assert!(matches!(&death, Json::Object(o) if !o.contains_key("killer")));
 }
+
+#[cfg(test)]
+mod map_icon_api_tests {
+    use super::{map_icon, Limits, Vm};
+    use base64::Engine as _;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn resource_files_are_required_and_bad_images_fail() {
+        let files = BTreeMap::from([
+            ("bad.png".into(), "bm90IGEgcG5n".into()),
+            ("large.png".into(), "A".repeat(409_601)),
+        ]);
+        let vm = Vm::new("map-api-validation-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, files, true).unwrap();
+        vm.load("test", r#"
+            local function rejected(path)
+                local sprite, why = map.icon("test", path)
+                assert(sprite == nil and type(why) == "string")
+            end
+            rejected("https://example.invalid/icon.png")
+            rejected("../icon.png")
+            rejected("missing.png")
+            rejected("bad.png")
+            rejected("large.png")
+        "#).unwrap();
+    }
+
+    #[test]
+    fn declared_png_registers_and_can_be_removed() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(&[255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        }
+        let files = BTreeMap::from([("icons/test.png".into(), base64::engine::general_purpose::STANDARD.encode(bytes))]);
+        let vm = Vm::new("map-api-register-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, files, true).unwrap();
+        vm.load("test", r#"
+            local icon, why = map.icon("test", "icons/test.png")
+            assert(type(icon) == "string" and why == nil)
+            assert(map.icon("test", "icons/test.png") == icon)
+            assert(map.icon("test", nil) == nil)
+        "#).unwrap();
+        crate::map_icons::release("map-api-register-test");
+    }
+
+    #[test]
+    fn guarded_example_uses_native_sprite_on_old_clients() {
+        let vm = Vm::new("map-api-legacy-test", Limits::CLIENT, |_| {}).unwrap();
+        vm.load("old client", r#"
+            map = {}
+            local icon = map.icon and map.icon("meet", "icons/meet.png")
+            assert((icon or "blip_race") == "blip_race")
+        "#).unwrap();
+    }
+
+    #[test]
+    fn unavailable_api_returns_a_reason() {
+        let vm = Vm::new("map-api-old-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, BTreeMap::new(), false).unwrap();
+        vm.load("test", r#"local icon, why = map.icon("test", "test.png"); assert(icon == nil and why)"#).unwrap();
+    }
+}
