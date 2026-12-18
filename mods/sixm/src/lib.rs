@@ -33,6 +33,8 @@ mod ghost_cars;
 mod game_phone;
 mod phone_held;
 mod game_picture;
+mod bc7;
+mod map_icons;
 mod game_text;
 mod browse;
 mod combat;

@@ -396,6 +396,7 @@ impl Shared {
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
         self.map_marks.remove(owner);
+        crate::map_icons::release(owner);
         self.release_peds(owner);
 
         crate::labels::release(owner);
@@ -665,6 +666,33 @@ fn ctrl_v_types_the_clipboard_and_nothing_else_reads_it() {
     assert_eq!(with_paste("a\u{16}b".into(), clip("é ok")), "aé okb", "in its place");
     assert_eq!(with_paste("\u{16}\u{16}".into(), clip("x")), "xx", "twice");
     assert_eq!(with_paste("a\u{16}".into(), || None), "a", "no text there");
+}
+
+/// Register a PNG declared in this resource's files. Returns a sprite for
+/// map.marks, or nil and a reason so the caller can use a built-in sprite.
+fn map_icon(vm: &Vm, files: std::collections::BTreeMap<String, String>, supported: bool) -> Result<(), String> {
+    let owner = vm.name().to_owned();
+    vm.function("map", "icon", move |_, (name, path): (String, Option<String>)| {
+        use base64::Engine as _;
+        let Some(path) = path else {
+            crate::map_icons::remove(&owner, &name);
+            return Ok((None, None));
+        };
+        if !supported { return Ok((None, Some("map icons are unavailable".to_owned()))); }
+        if !path.to_ascii_lowercase().ends_with(".png") || path.contains("..") || path.contains(':') || path.starts_with('/') || path.contains('\\') {
+            return Ok((None, Some("use a declared resource PNG path".to_owned())));
+        }
+        let Some(data) = files.get(&path) else { return Ok((None, Some("PNG is not in this resource's files".to_owned()))); };
+        if data.len() > 409_600 { return Ok((None, Some("PNG exceeds 300 KiB".to_owned()))); }
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok((None, Some("invalid PNG encoding".to_owned()))),
+        };
+        match crate::map_icons::set(&owner, &name, &bytes) {
+            Ok(sprite) => Ok((Some(sprite), None)),
+            Err(why) => Ok((None, Some(why))),
+        }
+    })
 }
 
 /// `map.marks(list)`: this resource's marks on the map, a list of
@@ -2408,8 +2436,12 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
-            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
-            let mine = crate::race::merged(&s.map_marks);
+            crate::map_icons::tick(m);
+            let mut race_marks = s.race_marks.clone();
+            crate::map_icons::resolve(&mut race_marks);
+            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &race_marks);
+            let mut mine = crate::race::merged(&s.map_marks);
+            crate::map_icons::resolve(&mut mine);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             if !std::mem::replace(&mut rt.looks_adopted, true) {
                 crate::tailor::adopt(m);
@@ -2572,6 +2604,7 @@ pub fn stop_all(m: &Mod) {
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
+        crate::map_icons::release_all();
         crate::labels::release_all();
 
         rt.shared.borrow_mut().markers.release_all();
@@ -3038,6 +3071,7 @@ impl Runtime {
         }
         // Its map marks go with it; the next tick takes them off the map.
         s.map_marks.remove(name);
+        crate::map_icons::release(name);
         // So do the people it placed: those that have stood their time at
         // once, the rest as they come.
         s.release_peds(name);
@@ -3914,6 +3948,7 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
+        map_icon(vm, b.files.clone(), crate::race::supported(m))?;
         placed_peds(vm, &self.shared, crate::race::supported(m))?;
 
         label_calls(vm)?;
