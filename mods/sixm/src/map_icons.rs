@@ -136,10 +136,12 @@ pub(crate) fn set(owner: &str, name: &str, png: &[u8]) -> Result<String, String>
     if png.len() > 300 * 1024 {
         return Err("a map icon is at most 300 KiB".into());
     }
-    let (w, h, rgba) = crate::game_picture::decode_png(png)?;
+    // Pixel count from the header, before anything is decoded.
+    let (w, h) = png_size(png)?;
     if w > 256 || h > 256 {
         return Err(format!("a map icon is at most 256 x 256, not {w} x {h}"));
     }
+    let (w, h, rgba) = crate::game_picture::decode_png(png)?;
     let mut icons = icons();
     if !icons
         .list
@@ -157,29 +159,27 @@ pub(crate) fn set(owner: &str, name: &str, png: &[u8]) -> Result<String, String>
         .collect();
     let spare = spare_for(&taken, owner, name)
         .ok_or(format!("all {} map icons are in use", SPARE.len()))?;
-    match icons.list.iter_mut().find(|e| e.spare == spare) {
-        // A new picture: put in at the next look (the old one's put back
-        // first is not needed: ours is replaced in the same slot).
-        Some(e) => {
-            e.data = data;
-            if let Some((place, old, _)) = e.put {
-                // Look again: `keep_ours` sees ours is not this picture's.
-                e.put = Some((place, old, 0));
-            }
-            e.said = None;
-        }
-        None => icons.list.push(Entry {
-            owner: owner.into(),
-            name: name.into(),
-            spare,
-            png: png.to_vec(),
-            data,
-            put: None,
-            said: None,
-        }),
-    }
+    // `spare_for` gives a free sprite here: this owner and name had none
+    // (that case returned above).
+    icons.list.push(Entry {
+        owner: owner.into(),
+        name: name.into(),
+        spare,
+        png: png.to_vec(),
+        data,
+        put: None,
+        said: None,
+    });
     icons.looked = None;
     Ok(sprite_of(spare))
+}
+
+/// A PNG's width and height, read from its header only.
+fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
+    let r = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .map_err(|e| format!("not a PNG: {e}"))?;
+    Ok((r.info().width, r.info().height))
 }
 
 /// Use the mark kind's built-in sprite until the texture is installed, or if
@@ -366,6 +366,11 @@ mod tests {
         assert!(set("validation-test", "a", b"not a png").is_err());
         assert!(set("validation-test", "a", &vec![0; 300 * 1024 + 1]).is_err());
         assert!(set("validation-test", "a", &png(257, 1)).is_err());
+        assert_eq!(png_size(&png(3, 2)).unwrap(), (3, 2));
+        assert!(
+            set("validation-test", "a", &png(300, 300)).is_err(),
+            "over 256 a side is refused by the header"
+        );
     }
 
     #[test]

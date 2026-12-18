@@ -3948,7 +3948,9 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
-        map_icon(vm, b.files.clone(), crate::race::supported(m))?;
+        // Only the PNGs: a bundle can also carry megabytes of models.
+        let pngs = b.files.iter().filter(|(p, _)| p.to_ascii_lowercase().ends_with(".png")).map(|(p, d)| (p.clone(), d.clone())).collect();
+        map_icon(vm, pngs, crate::race::supported(m))?;
         placed_peds(vm, &self.shared, crate::race::supported(m))?;
 
         label_calls(vm)?;
