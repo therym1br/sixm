@@ -29,6 +29,10 @@ again only when the game's own picture is confirmed back (or the game's
 dictionary is confirmed to have been loaded again); if the game does not
 take it back at once, the slot stays reserved and is tried again.
 
+When FasterMP unloads, the game's pictures are put back (a few tries) and
+the background worker is closed and joined before unloading continues. A
+picture the game still refuses is kept with its receipt and logged.
+
 If registration fails, use the built-in sprite in the example. Until the
 picture is on the map, and while the game's dictionary is unavailable,
 `map.marks` also uses the mark kind's built-in sprite. A PNG whose data is

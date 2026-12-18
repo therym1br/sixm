@@ -2656,6 +2656,7 @@ pub fn stop_all(m: &Mod) {
 /// FasterMP unloading: every resource stopped, and nothing left for a next tick.
 pub fn unload(m: &Mod) {
     stop_all(m);
+    crate::map_icons::finish(m);
     with_rt(|rt| {
         rt.race_organizers.unload(m);
         rt.placed_peds.unload(m);

@@ -20,7 +20,8 @@
 //! worker thread; its place is reserved when `map.icon` is called.
 
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The dictionary the map's icons come from.
@@ -167,21 +168,63 @@ struct Job {
     png: Vec<u8>,
 }
 
-/// The one worker that decodes and fits pictures. At most one job is queued
-/// per reserved sprite, so the queue is as small as the list of sprites.
-fn worker() -> &'static SyncSender<Job> {
-    static WORKER: OnceLock<SyncSender<Job>> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        let (tx, rx) = sync_channel::<Job>(SPARE.len());
-        let _ = std::thread::Builder::new()
-            .name("map-icons".into())
-            .spawn(move || {
-                for job in rx {
-                    convert(job);
-                }
-            });
-        tx
-    })
+/// The one worker that decodes and fits pictures, owned here: started on the
+/// first picture, closed and joined when FasterMP unloads ([`finish`]), so no
+/// thread of ours is left running code in an unloaded DLL. At most one job is
+/// queued per reserved sprite, so the queue is as small as the list of
+/// sprites.
+struct Pool {
+    tx: Option<SyncSender<Job>>,
+    thread: Option<JoinHandle<()>>,
+    /// Closed for good: nothing is started again.
+    closed: bool,
+}
+
+impl Pool {
+    const fn new() -> Self {
+        Pool {
+            tx: None,
+            thread: None,
+            closed: false,
+        }
+    }
+
+    /// Queues `job` for `run`, starting the worker if it is not running.
+    fn submit(&mut self, run: fn(Job), job: Job) -> Result<(), ()> {
+        if self.closed {
+            return Err(());
+        }
+        if self.tx.is_none() {
+            let (tx, rx) = sync_channel::<Job>(SPARE.len());
+            let thread = std::thread::Builder::new()
+                .name("map-icons".into())
+                .spawn(move || {
+                    for job in rx {
+                        run(job);
+                    }
+                })
+                .map_err(|_| ())?;
+            self.tx = Some(tx);
+            self.thread = Some(thread);
+        }
+        self.tx.as_ref().ok_or(())?.try_send(job).map_err(|_| ())
+    }
+
+    /// Closes the queue and waits for the worker: what was queued is made
+    /// first, and the thread has returned when this does.
+    fn shutdown(&mut self) {
+        self.closed = true;
+        self.tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+fn pool() -> std::sync::MutexGuard<'static, Pool> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Makes one picture and hands it to the registration it was made for, if
@@ -261,13 +304,12 @@ pub(crate) fn set(owner: &str, name: &str, png: &[u8]) -> Result<String, String>
         icons.looked = None;
         (id, handle_of(token))
     };
-    if worker()
-        .try_send(Job {
-            id,
-            png: png.to_vec(),
-        })
-        .is_err()
-    {
+    let job = Job {
+        id,
+        png: png.to_vec(),
+    };
+    // Not with the list locked: the worker takes that lock.
+    if pool().submit(convert, job).is_err() {
         let mut icons = icons();
         if let Some(at) = icons.list.iter().position(|e| e.id == id) {
             icons.list.remove(at);
@@ -331,15 +373,54 @@ pub(crate) fn release(owner: &str) {
     }
 }
 
-/// Every resource's, as they all stop.
+/// Every resource's, as they all stop. Restores that were refused earlier
+/// are tried again too, also when nothing new is let go here.
 pub(crate) fn release_all() {
+    release_all_with(restore_in_game);
+}
+
+fn release_all_with(mut run: impl FnMut(&Restoring) -> crate::game_picture::Restore) {
     let mut icons = icons();
     let gone = std::mem::take(&mut icons.list);
-    let ours = hold(&mut icons, gone);
+    hold(&mut icons, gone);
     drop(icons);
-    if ours {
-        settle(None, restore_in_game);
+    settle(None, &mut run);
+}
+
+/// FasterMP unloading for good: everything let go, the game's pictures put
+/// back (a few tries, as the title may be busy), and the worker closed and
+/// joined. A restore the title still refuses is kept, with its receipt, and
+/// logged; it is the number returned.
+pub(crate) fn finish(m: &crate::Mod) -> usize {
+    let left = finish_with(restore_in_game, FINISH_TRIES, FINISH_WAIT);
+    if left > 0 {
+        m.log(&format!(
+            "map icons: {left} game picture(s) could not be put back before unloading; \
+             their sprites stay reserved"
+        ));
     }
+    left
+}
+
+const FINISH_TRIES: usize = 5;
+const FINISH_WAIT: Duration = Duration::from_millis(20);
+
+fn finish_with(
+    mut run: impl FnMut(&Restoring) -> crate::game_picture::Restore,
+    tries: usize,
+    wait: Duration,
+) -> usize {
+    release_all_with(&mut run);
+    for _ in 1..tries {
+        if icons().restoring.is_empty() {
+            break;
+        }
+        std::thread::sleep(wait);
+        settle(None, &mut run);
+    }
+    // After the pictures: nothing the worker still holds can add to them.
+    pool().shutdown();
+    icons().restoring.len()
 }
 
 /// Lets these registrations go: their handles are refused from now on, and
@@ -477,6 +558,89 @@ mod tests {
 
     fn turn() -> std::sync::MutexGuard<'static, ()> {
         TEST_TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn count(_: Job) {
+        RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_worker_is_closed_and_joined_and_not_started_again() {
+        let mut pool = Pool::new();
+        let before = RAN.load(std::sync::atomic::Ordering::SeqCst);
+        for id in 0..3 {
+            pool.submit(count, Job { id, png: Vec::new() }).unwrap();
+        }
+        pool.shutdown();
+        assert!(pool.thread.is_none() && pool.tx.is_none(), "nothing is left running");
+        assert_eq!(
+            RAN.load(std::sync::atomic::Ordering::SeqCst) - before,
+            3,
+            "what was queued is made before the thread returns"
+        );
+        assert!(
+            pool.submit(count, Job { id: 9, png: Vec::new() }).is_err(),
+            "no new worker after the final unload"
+        );
+        assert!(pool.thread.is_none());
+    }
+
+    fn pending(owner: &str, spare: usize, ours: usize) -> Restoring {
+        Restoring {
+            owner: owner.into(),
+            spare,
+            hash: hash_of(spare),
+            place: crate::game_picture::Place { dictionary: 1, at: 8 },
+            old: 11,
+            ours,
+        }
+    }
+
+    #[test]
+    fn final_teardown_settles_an_earlier_refused_restore_with_nothing_active() {
+        let _t = turn();
+        // A restore refused earlier, and no active icon at all.
+        icons().restoring.push(pending("final-test", 3, 777));
+        assert!(icons().list.iter().all(|e| e.owner != "final-test"));
+        let mut asked = 0;
+        let left = finish_with(
+            |r| {
+                if r.owner != "final-test" {
+                    return Restore::Retry("not this test's");
+                }
+                asked += 1;
+                if asked < 3 {
+                    Restore::Retry("busy")
+                } else {
+                    Restore::Done
+                }
+            },
+            5,
+            Duration::ZERO,
+        );
+        assert_eq!(asked, 3, "tried again until the title took it");
+        let _ = left;
+        assert!(icons().restoring.iter().all(|r| r.owner != "final-test"));
+        // The pool was closed by this: reopen it for the other tests.
+        pool().closed = false;
+    }
+
+    #[test]
+    fn final_teardown_keeps_the_receipt_the_title_refuses() {
+        let _t = turn();
+        icons().restoring.push(pending("refused-test", 4, 888));
+        let left = finish_with(|_| Restore::Retry("busy"), 3, Duration::ZERO);
+        assert!(left >= 1);
+        {
+            let icons = icons();
+            let r = icons.restoring.iter().find(|r| r.owner == "refused-test");
+            assert!(r.is_some_and(|r| r.ours == 888 && r.old == 11), "receipt kept");
+            assert!(taken(&icons).contains(&4), "sprite still reserved");
+        }
+        settle(Some("refused-test"), |_| Restore::Retired);
+        pool().closed = false;
     }
 
     #[test]
