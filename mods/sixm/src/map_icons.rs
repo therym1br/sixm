@@ -25,6 +25,24 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Older loaders release DLLs immediately after unload callbacks.
+pub(crate) fn host_supported(provider: *const ()) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleExW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        };
+        let mut module = std::ptr::null_mut();
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            provider.cast(), &mut module,
+        ) != 0 && GetProcAddress(module, c"larp_host_deferred_unload_v1".as_ptr().cast()).is_some()
+    }
+    #[cfg(not(windows))]
+    { let _ = provider; false }
+}
+
 /// The dictionary the map's icons come from.
 const DICTIONARY: &str = "blips";
 /// Sprites `blips` has that the map does not show in multiplayer (the

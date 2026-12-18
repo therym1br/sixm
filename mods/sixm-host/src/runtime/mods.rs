@@ -68,6 +68,7 @@ struct Loaded {
     ticks: Vec<(TickFn, usize)>,
     unloads: Vec<(TickFn, usize)>,
     stopping: bool,
+    reload_pending: bool,
     commands: Vec<(String, CommandFn, usize)>,
     script_filters: Vec<(ScriptStartFn, usize)>,
     /// Whether the mod asked for the bare content.
@@ -487,6 +488,7 @@ fn load(file: &Path) -> bool {
             ticks: Vec::new(),
             unloads: Vec::new(),
             stopping: false,
+            reload_pending: false,
             commands: Vec::new(),
             script_filters: Vec::new(),
             bare: false,
@@ -511,6 +513,29 @@ fn load(file: &Path) -> bool {
         );
     }
     true
+}
+
+/// Retain reload requests until the old instance can be released.
+fn request_reload(id: u32) {
+    if let Some(l) = mods().loaded.iter_mut().find(|l| l.id == id) {
+        l.reload_pending = true;
+    }
+}
+
+fn resume_reload(id: u32) -> Option<(String, bool)> {
+    let file = mods().loaded.iter().find(|l| l.id == id && l.reload_pending)?.source.clone();
+    let name = unload(id)?;
+    let ok = load(&file);
+    Some((name, ok))
+}
+
+fn resume_pending_reloads() {
+    let ids: Vec<u32> = mods().loaded.iter().filter(|l| l.reload_pending).map(|l| l.id).collect();
+    for id in ids {
+        if let Some((name, ok)) = resume_reload(id) {
+            tracing::info!("mods: reload {name}: {}", if ok { "done" } else { "failed; see log" });
+        }
+    }
 }
 
 /// Unloads the mod `id`: its unload callbacks, then all it registered, and
@@ -542,7 +567,7 @@ fn unload(id: u32) -> Option<String> {
     if let Some(check) = check {
         let check: extern "C" fn() -> bool = unsafe { std::mem::transmute(check) };
         if !check() {
-            tracing::warn!("mods: unload deferred until game references are released");
+            tracing::debug!("mods: unload deferred until game references are released");
             return None;
         }
     }
@@ -603,6 +628,7 @@ fn watch(folder: &Path) -> Vec<String> {
             .loaded
             .iter()
             .filter_map(|l| {
+                if l.stopping || l.reload_pending { return None; }
                 let t = changed_at(&l.source);
                 (t.is_some() && t != l.changed && settled(t)).then(|| (l.id, l.source.clone()))
             })
@@ -615,9 +641,9 @@ fn watch(folder: &Path) -> Vec<String> {
             did.push(format!("unloaded {name} (its DLL is gone)"));
         }
     }
-    for (id, file) in changed {
-        if let Some(name) = unload(id) {
-            let ok = load(&file);
+    for (id, _) in changed {
+        request_reload(id);
+        if let Some((name, ok)) = resume_reload(id) {
             did.push(format!("reloaded {name}{}", if ok { "" } else { " (failed; see the log)" }));
             notice("larp", format!("mod {name} reloaded"), Duration::from_secs(3));
         }
@@ -726,6 +752,9 @@ fn run_tick() {
         for did in watch(&r.folder) {
             tracing::info!("mods: {did}");
         }
+    }
+    if tick.is_multiple_of(30) {
+        resume_pending_reloads();
     }
     let ticks: Vec<(u32, TickFn, usize)> =
         mods().loaded.iter().filter(|l| !l.stopping).flat_map(|l| l.ticks.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
@@ -846,9 +875,12 @@ fn run_command(id: &str, line: &str) {
                 return error(&format!("no mod `{rest}` loaded"));
             }
             let mut said = Vec::new();
-            for (id, file) in ids {
-                if let Some(name) = unload(id) {
-                    said.push(format!("{name}: {}", if load(&file) { "reloaded" } else { "unloaded, and failed to load again" }));
+            for (id, _) in ids {
+                request_reload(id);
+                if let Some((name, ok)) = resume_reload(id) {
+                    said.push(format!("{name}: {}", if ok { "reloaded" } else { "unloaded, and failed to load again" }));
+                } else {
+                    said.push(format!("mod #{id}: reload deferred"));
                 }
             }
             if rest.is_empty()

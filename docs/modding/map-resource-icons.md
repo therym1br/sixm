@@ -11,6 +11,9 @@ map.marks({{
 }})
 ```
 
+Custom PNGs require a host that supports deferred DLL unloading. On an older
+host, `map.icon` returns nil and the mark uses its built-in sprite.
+
 Only files in the calling resource are accepted. PNGs are limited to
 300 KiB and 256 pixels per side, checked from the file's header before
 anything is decoded. Each resource can register up to eight icons; the
@@ -29,9 +32,9 @@ again only when the game's own picture is confirmed back (or the game's
 dictionary is confirmed to have been loaded again); if the game does not
 take it back at once, the slot stays reserved and is tried again.
 
-When FasterMP unloads, the game's pictures are put back (a few tries) and
-the background worker is closed and joined before unloading continues. A
-picture the game still refuses is kept with its receipt and logged.
+When FasterMP unloads, queued conversions are cancelled. The host keeps the
+DLL loaded while an active conversion finishes and while game pictures still
+need restoring. A deferred reload resumes when unloading is safe.
 
 If registration fails, use the built-in sprite in the example. Until the
 picture is on the map, and while the game's dictionary is unavailable,

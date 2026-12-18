@@ -14,6 +14,8 @@
 //!
 //! `mod sixm help` lists the commands.
 
+static MAP_ICON_HOST_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -227,6 +229,7 @@ pub extern "C" fn larp_mod_can_unload() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_mod_main(api: &'static larp_mod_api::Api) {
     let provider = api.log as *const ();
+    MAP_ICON_HOST_SUPPORTED.store(map_icons::host_supported(provider), std::sync::atomic::Ordering::Release);
     story::host(api);
     let api = native_task_order::wrap(api);
     if let Some(m) = Mod::new(api, "sixm") {
