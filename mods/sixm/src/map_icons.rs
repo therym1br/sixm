@@ -9,10 +9,18 @@
 //! picture takes the place of one of [`SPARE`], sprites the dictionary has
 //! and the map does not show in this mode, and `map.marks` names that
 //! sprite. The game's own picture is kept and put back when the resource
-//! stops or lets the icon go. Ours are put in again if the game loads the
-//! dictionary again (each [`tick`] looks).
+//! stops or lets the icon go; until that is confirmed the sprite stays
+//! reserved. Ours are put in again if the game loads the dictionary again
+//! (each [`tick`] looks).
+//!
+//! `map.icon` gives a resource a handle of its own, not the sprite's hash: a
+//! handle names one registration of one resource, and once that is removed
+//! (or the resource stops) marks that still use it fall back to their kind's
+//! own sprite, whoever has the spare sprite next. The picture is made on a
+//! worker thread; its place is reserved when `map.icon` is called.
 
-use std::sync::Mutex;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The dictionary the map's icons come from.
@@ -48,13 +56,17 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// One resource's picture in one spare sprite.
 struct Entry {
+    /// This registration, never used again.
+    id: u64,
     owner: String,
     name: String,
     spare: usize,
+    /// Unique registration number, kept separate from native sprite hashes.
+    token: u64,
     /// Original PNG, retained to make repeated registrations idempotent.
     png: Vec<u8>,
-    /// The 64 x 64 BC7 picture.
-    data: Vec<u8>,
+    /// The 64 x 64 BC7 picture; None while the worker is making it.
+    data: Option<Vec<u8>>,
     /// Where it is in the game's dictionary, the texture it took the place
     /// of, and ours there.
     put: Option<(crate::game_picture::Place, usize, usize)>,
@@ -62,13 +74,32 @@ struct Entry {
     said: Option<String>,
 }
 
+/// A spare sprite whose game picture is not back yet: reserved until it is,
+/// or until ours is known to be gone from the dictionary.
+#[derive(Clone)]
+struct Restoring {
+    owner: String,
+    spare: usize,
+    hash: u32,
+    place: crate::game_picture::Place,
+    old: usize,
+    ours: usize,
+}
+
 struct Icons {
     list: Vec<Entry>,
+    restoring: Vec<Restoring>,
+    /// Things to log at the next tick.
+    notes: Vec<String>,
+    next_id: u64,
     looked: Option<Instant>,
 }
 
 static ICONS: Mutex<Icons> = Mutex::new(Icons {
     list: Vec::new(),
+    restoring: Vec::new(),
+    notes: Vec::new(),
+    next_id: 1,
     looked: None,
 });
 
@@ -90,9 +121,18 @@ pub(crate) fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn hash_of(i: usize) -> u32 {
+    crate::script_markers::joaat(SPARE[i])
+}
+
 /// The sprite `map.marks` names for spare `i`, as its `icon`.
 pub(crate) fn sprite_of(i: usize) -> String {
-    format!("0x{:08X}", crate::script_markers::joaat(SPARE[i]))
+    format!("0x{:08X}", hash_of(i))
+}
+
+/// A handle as `map.icon` returns it, which `map.marks` takes as `icon`.
+fn handle_of(token: u64) -> String {
+    format!("map-icon:{token}")
 }
 
 /// A PNG's RGBA as the game's map icon: its shape only (alpha; the colour
@@ -106,17 +146,71 @@ pub(crate) fn cut_out(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     crate::bc7::encode(SIDE, SIDE, &small)
 }
 
-/// The spare sprite for `owner`'s icon `name`: the one it has, else the
-/// first nobody has. None: all are taken.
-fn spare_for(list: &[(&str, &str, usize)], owner: &str, name: &str) -> Option<usize> {
-    if let Some(e) = list.iter().find(|e| e.0 == owner && e.1 == name) {
-        return Some(e.2);
+/// The first spare sprite nobody holds (`taken`: the ones held).
+fn free_spare(taken: &[usize]) -> Option<usize> {
+    (0..SPARE.len()).find(|i| !taken.contains(i))
+}
+
+/// Spares in use: a picture's, or one whose game picture is not back.
+fn taken(icons: &Icons) -> Vec<usize> {
+    icons
+        .list
+        .iter()
+        .map(|e| e.spare)
+        .chain(icons.restoring.iter().map(|r| r.spare))
+        .collect()
+}
+
+/// A picture to make.
+struct Job {
+    id: u64,
+    png: Vec<u8>,
+}
+
+/// The one worker that decodes and fits pictures. At most one job is queued
+/// per reserved sprite, so the queue is as small as the list of sprites.
+fn worker() -> &'static SyncSender<Job> {
+    static WORKER: OnceLock<SyncSender<Job>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Job>(SPARE.len());
+        let _ = std::thread::Builder::new()
+            .name("map-icons".into())
+            .spawn(move || {
+                for job in rx {
+                    convert(job);
+                }
+            });
+        tx
+    })
+}
+
+/// Makes one picture and hands it to the registration it was made for, if
+/// that is still there (the resource may have stopped, or let it go).
+fn convert(job: Job) {
+    if !icons().list.iter().any(|e| e.id == job.id) {
+        return;
     }
-    (0..SPARE.len()).find(|i| !list.iter().any(|e| e.2 == *i))
+    let made = crate::game_picture::decode_png(&job.png).map(|(w, h, rgba)| cut_out(w, h, &rgba));
+    let mut icons = icons();
+    let Some(at) = icons.list.iter().position(|e| e.id == job.id) else {
+        return;
+    };
+    match made {
+        Ok(data) => icons.list[at].data = Some(data),
+        Err(why) => {
+            let e = icons.list.remove(at);
+            icons.notes.push(format!(
+                "map icon {} of {} is not a usable PNG: {why}",
+                e.name, e.owner
+            ));
+        }
+    }
 }
 
 /// `map.icon(name, png)`: `owner`'s picture as the map icon `name`; Ok: the
-/// sprite to give `map.marks` as `icon`. Registering the same PNG again keeps the sprite.
+/// handle to give `map.marks` as `icon`. Registering the same PNG again keeps
+/// the handle. The size is checked here; the picture is made on the worker,
+/// and until it is on the map the mark shows its kind's own sprite.
 pub(crate) fn set(owner: &str, name: &str, png: &[u8]) -> Result<String, String> {
     check_name(name)?;
     {
@@ -127,7 +221,7 @@ pub(crate) fn set(owner: &str, name: &str, png: &[u8]) -> Result<String, String>
             .find(|e| e.owner == owner && e.name == name)
         {
             return if e.png == png {
-                Ok(sprite_of(e.spare))
+                Ok(handle_of(e.token))
             } else {
                 Err("remove the old icon before changing its PNG".into())
             };
@@ -141,37 +235,46 @@ pub(crate) fn set(owner: &str, name: &str, png: &[u8]) -> Result<String, String>
     if w > 256 || h > 256 {
         return Err(format!("a map icon is at most 256 x 256, not {w} x {h}"));
     }
-    let (w, h, rgba) = crate::game_picture::decode_png(png)?;
-    let mut icons = icons();
-    if !icons
-        .list
-        .iter()
-        .any(|e| e.owner == owner && e.name == name)
-        && icons.list.iter().filter(|e| e.owner == owner).count() >= 8
+    // Reserve the place before any work is done, so a registration that
+    // will be refused costs nothing.
+    let (id, handle) = {
+        let mut icons = icons();
+        if icons.list.iter().filter(|e| e.owner == owner).count() >= 8 {
+            return Err("a resource may use at most 8 map icons".into());
+        }
+        let spare = free_spare(&taken(&icons))
+            .ok_or(format!("all {} map icons are in use", SPARE.len()))?;
+        let id = icons.next_id;
+        icons.next_id = id.checked_add(1).ok_or("map icon generations exhausted")?;
+        let token = id;
+        icons.list.push(Entry {
+            id,
+            owner: owner.into(),
+            name: name.into(),
+            spare,
+            token,
+            png: png.to_vec(),
+            data: None,
+            put: None,
+            said: None,
+        });
+        icons.looked = None;
+        (id, handle_of(token))
+    };
+    if worker()
+        .try_send(Job {
+            id,
+            png: png.to_vec(),
+        })
+        .is_err()
     {
-        return Err("a resource may use at most 8 map icons".into());
+        let mut icons = icons();
+        if let Some(at) = icons.list.iter().position(|e| e.id == id) {
+            icons.list.remove(at);
+        }
+        return Err("map icons are unavailable".into());
     }
-    let data = cut_out(w, h, &rgba);
-    let taken: Vec<(&str, &str, usize)> = icons
-        .list
-        .iter()
-        .map(|e| (e.owner.as_str(), e.name.as_str(), e.spare))
-        .collect();
-    let spare = spare_for(&taken, owner, name)
-        .ok_or(format!("all {} map icons are in use", SPARE.len()))?;
-    // `spare_for` gives a free sprite here: this owner and name had none
-    // (that case returned above).
-    icons.list.push(Entry {
-        owner: owner.into(),
-        name: name.into(),
-        spare,
-        png: png.to_vec(),
-        data,
-        put: None,
-        said: None,
-    });
-    icons.looked = None;
-    Ok(sprite_of(spare))
+    Ok(handle)
 }
 
 /// A PNG's width and height, read from its header only.
@@ -182,75 +285,134 @@ fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
     Ok((r.info().width, r.info().height))
 }
 
-/// Use the mark kind's built-in sprite until the texture is installed, or if
-/// the game rejected it. A later tick can restore the custom sprite.
-pub(crate) fn resolve(marks: &mut [crate::race::Mark]) {
+/// What `owner`'s marks are drawn with. A handle of `owner`'s that is on the
+/// map becomes its sprite; a handle that is not on the map yet, that is gone,
+/// or that is another resource's becomes the mark kind's own sprite. Any
+/// other icon is the game's own sprite and is left alone.
+pub(crate) fn resolve(owner: &str, marks: &mut [crate::race::Mark]) {
     let icons = icons();
     for mark in marks {
-        if let Some(sprite) = mark.icon {
-            if icons
-                .list
-                .iter()
-                .any(|e| crate::script_markers::joaat(SPARE[e.spare]) == sprite && e.put.is_none())
-            {
-                mark.icon = None;
-            }
-        }
+        let Some(token) = mark.custom_icon else {
+            continue;
+        };
+        mark.icon = icons
+            .list
+            .iter()
+            .find(|e| e.token == token && e.owner == owner && e.put.is_some())
+            .map(|e| hash_of(e.spare));
     }
 }
 
 /// `map.icon(name, nil)`: the game's own picture back in that sprite.
 pub(crate) fn remove(owner: &str, name: &str) {
-    let gone: Vec<Entry> = {
-        let mut icons = icons();
-        let (gone, kept) = std::mem::take(&mut icons.list)
-            .into_iter()
-            .partition(|e| e.owner == owner && e.name == name);
-        icons.list = kept;
-        gone
-    };
-    put_back(gone);
+    let mut icons = icons();
+    let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut icons.list)
+        .into_iter()
+        .partition(|e| e.owner == owner && e.name == name);
+    icons.list = kept;
+    let ours = hold(&mut icons, gone);
+    drop(icons);
+    if ours {
+        settle(Some(owner), restore_in_game);
+    }
 }
 
 /// Everything `owner` put on the map, as it stops.
 pub(crate) fn release(owner: &str) {
-    let gone: Vec<Entry> = {
-        let mut icons = icons();
-        let (gone, kept) = std::mem::take(&mut icons.list)
-            .into_iter()
-            .partition(|e| e.owner == owner);
-        icons.list = kept;
-        gone
-    };
-    put_back(gone);
+    let mut icons = icons();
+    let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut icons.list)
+        .into_iter()
+        .partition(|e| e.owner == owner);
+    icons.list = kept;
+    let ours = hold(&mut icons, gone);
+    drop(icons);
+    if ours {
+        settle(Some(owner), restore_in_game);
+    }
 }
 
 /// Every resource's, as they all stop.
 pub(crate) fn release_all() {
-    let gone = std::mem::take(&mut icons().list);
-    put_back(gone);
+    let mut icons = icons();
+    let gone = std::mem::take(&mut icons.list);
+    let ours = hold(&mut icons, gone);
+    drop(icons);
+    if ours {
+        settle(None, restore_in_game);
+    }
 }
 
-fn put_back(gone: Vec<Entry>) {
+/// Lets these registrations go: their handles are refused from now on, and
+/// each one that took a game picture keeps its sprite reserved until the
+/// game's picture is back. True when some did.
+fn hold(icons: &mut Icons, gone: Vec<Entry>) -> bool {
+    let mut any = false;
     for e in gone {
         if let Some((place, old, ours)) = e.put {
             if ours != 0 {
-                crate::game_picture::put_back(DICTIONARY, place, ours, old);
+                icons.restoring.push(Restoring {
+                    owner: e.owner,
+                    spare: e.spare,
+                    hash: hash_of(e.spare),
+                    place,
+                    old,
+                    ours,
+                });
+                any = true;
             }
+        }
+    }
+    any
+}
+
+fn restore_in_game(r: &Restoring) -> crate::game_picture::Restore {
+    crate::game_picture::put_back(DICTIONARY, r.hash, r.place, r.ours, r.old)
+}
+
+/// Tries every restore (`owner`'s, or all): one that is done, or whose
+/// texture is known to be gone, frees its sprite; any other stays reserved
+/// for the next try.
+fn settle(owner: Option<&str>, mut run: impl FnMut(&Restoring) -> crate::game_picture::Restore) {
+    use crate::game_picture::Restore;
+    let todo: Vec<Restoring> = icons()
+        .restoring
+        .iter()
+        .filter(|r| owner.is_none_or(|o| r.owner == o))
+        .cloned()
+        .collect();
+    for r in todo {
+        // Not under the lock: it takes the game's.
+        if matches!(run(&r), Restore::Done | Restore::Retired) {
+            icons()
+                .restoring
+                .retain(|x| !(x.spare == r.spare && x.ours == r.ours));
         }
     }
 }
 
 /// Puts each picture in where it is not (yet, or since the game loaded the
-/// dictionary again), twice a second at most.
+/// dictionary again), and tries again the restores that were refused, twice
+/// a second at most.
 pub(crate) fn tick(m: &crate::Mod) {
-    let mut icons = icons();
-    if icons.list.is_empty() || icons.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
-        return;
+    {
+        let mut icons = icons();
+        for note in icons.notes.drain(..) {
+            m.log(&note);
+        }
+        if (icons.list.is_empty() && icons.restoring.is_empty())
+            || icons.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY)
+        {
+            return;
+        }
+        icons.looked = Some(Instant::now());
     }
-    icons.looked = Some(Instant::now());
+    settle(None, restore_in_game);
+    let mut icons = icons();
     for e in &mut icons.list {
-        let hash = crate::script_markers::joaat(SPARE[e.spare]);
+        let Some(data) = e.data.as_deref() else {
+            continue;
+        };
+        let hash = hash_of(e.spare);
         let ours = e.put.map_or(0, |p| p.2);
         match crate::game_picture::keep_ours(
             DICTIONARY,
@@ -260,17 +422,14 @@ pub(crate) fn tick(m: &crate::Mod) {
             SIDE as u32,
             BC7,
             ICON_BYTE,
-            &e.data,
+            data,
         ) {
             Ok(None) => {}
             Ok(Some((place, old, new))) => {
-                // The game's own picture is what we first took out of this
-                // dictionary: a picture of ours replaced is not put back.
-                let game = match e.put {
-                    Some((p, first, _)) if p.dictionary == place.dictionary => first,
-                    _ => old,
-                };
-                e.put = Some((place, game, new));
+                // keep_ours returns Some only when the current slot no longer
+                // contains ours. Its displaced texture is the new receipt,
+                // even if the dictionary address was reused.
+                e.put = Some((place, old, new));
                 e.said = None;
                 m.log(&format!(
                     "map icon {} of {} is on the map as {}",
@@ -290,9 +449,71 @@ pub(crate) fn tick(m: &crate::Mod) {
     }
 }
 
+/// Tests that register icons share one list of sprites: they take turns.
+#[cfg(test)]
+pub(crate) static TEST_TURN: Mutex<()> = Mutex::new(());
+
+/// Waits until `owner`'s pictures are made.
+#[cfg(test)]
+pub(crate) fn wait_made(owner: &str) {
+    for _ in 0..1000 {
+        if icons()
+            .list
+            .iter()
+            .filter(|e| e.owner == owner)
+            .all(|e| e.data.is_some())
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the pictures of {owner} were not made in 10 s");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game_picture::Restore;
+
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        TEST_TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn removed_handles_stay_fallback_after_many_registrations() {
+        let _t = turn();
+        let image = png(1, 1);
+        let owner = "many-handles-test";
+        let first = set(owner, "first", &image).unwrap();
+        wait_made(owner);
+        remove(owner, "first");
+        for _ in 0..520 {
+            let next = set(owner, "next", &image).unwrap();
+            assert_ne!(next, first);
+            wait_made(owner);
+            remove(owner, "next");
+        }
+        let mut marks = mark_with(&first);
+        resolve(owner, &mut marks);
+        assert_eq!(marks[0].icon, None);
+        assert!(marks[0].custom_icon.is_some());
+        let mut unknown = mark_with("map-icon:18446744073709551615");
+        resolve(owner, &mut unknown);
+        assert_eq!(unknown[0].icon, None);
+    }
+
+    #[test]
+    fn handles_are_distinct_from_hashes_and_checkpoint_icons_are_rejected() {
+        let mut custom = mark_with("map-icon:42");
+        let native = mark_with("0x0000002A");
+        assert_eq!(custom[0].custom_icon, Some(42));
+        assert_eq!(native[0].custom_icon, None);
+        assert_eq!(native[0].icon, Some(42));
+        resolve("parser-test", &mut custom);
+        assert_eq!(custom[0].icon, None);
+        assert!(crate::race::mark(1., 2., 3., "next", None, Some("map-icon:42")).is_err());
+        assert!(crate::race::mark(1., 2., 3., "place", None, Some("map-icon:0")).is_err());
+    }
 
     #[test]
     fn names_are_checked() {
@@ -304,20 +525,12 @@ mod tests {
     }
 
     #[test]
-    fn spares_are_kept_and_shared_out() {
-        let list = [("a", "one", 0), ("b", "one", 1)];
-        assert_eq!(
-            spare_for(&list, "a", "one"),
-            Some(0),
-            "the same icon keeps its sprite"
-        );
-        assert_eq!(
-            spare_for(&list, "a", "two"),
-            Some(2),
-            "a new one takes the first free"
-        );
-        let full: Vec<(&str, &str, usize)> = (0..SPARE.len()).map(|i| ("a", "x", i)).collect();
-        assert_eq!(spare_for(&full, "b", "y"), None);
+    fn spares_are_shared_out() {
+        assert_eq!(free_spare(&[]), Some(0));
+        assert_eq!(free_spare(&[0, 1]), Some(2), "the first free");
+        assert_eq!(free_spare(&[1]), Some(0));
+        let all: Vec<usize> = (0..SPARE.len()).collect();
+        assert_eq!(free_spare(&all), None);
     }
 
     #[test]
@@ -361,6 +574,10 @@ mod tests {
         out
     }
 
+    fn mark_with(icon: &str) -> Vec<crate::race::Mark> {
+        vec![crate::race::mark(1., 2., 3., "place", None, Some(icon)).unwrap()]
+    }
+
     #[test]
     fn rejects_invalid_and_oversized_pngs() {
         assert!(set("validation-test", "a", b"not a png").is_err());
@@ -371,28 +588,189 @@ mod tests {
             set("validation-test", "a", &png(300, 300)).is_err(),
             "over 256 a side is refused by the header"
         );
+        assert!(
+            icons().list.iter().all(|e| e.owner != "validation-test"),
+            "a refused registration holds no place"
+        );
     }
 
     #[test]
-    fn registration_is_bounded_and_falls_back_until_installed() {
+    fn a_refused_registration_costs_no_work() {
+        let _t = turn();
+        let image = png(1, 1);
+        let owner = "early-test";
+        for i in 0..8 {
+            set(owner, &format!("icon{i}"), &image).unwrap();
+        }
+        // The ninth is refused before anything is decoded: a PNG whose data
+        // is not valid but whose header is, is refused for the count, not
+        // for the data.
+        let mut broken = png(1, 1);
+        let n = broken.len();
+        broken[n - 20] ^= 0xFF;
+        assert_eq!(
+            set(owner, "ninth", &broken).unwrap_err(),
+            "a resource may use at most 8 map icons"
+        );
+        wait_made(owner);
+        release(owner);
+    }
+
+    #[test]
+    fn handles_are_scoped_to_their_registration() {
+        let _t = turn();
+        let image = png(1, 1);
+        let owner = "handle-test";
+        let handle = set(owner, "one", &image).unwrap();
+        assert_eq!(set(owner, "one", &image).unwrap(), handle, "kept");
+        assert!(set(owner, "one", &png(2, 2)).is_err(), "remove it first");
+        assert!(
+            !(0..SPARE.len()).any(|i| sprite_of(i) == handle),
+            "a handle is not a stock sprite's hash"
+        );
+        wait_made(owner);
+
+        // Not on the map yet: the mark's own kind.
+        let mut marks = mark_with(&handle);
+        resolve(owner, &mut marks);
+        assert_eq!(marks[0].icon, None);
+
+        // On the map (as `tick` leaves it): its sprite, for its owner only.
+        let spare = {
+            let mut icons = icons();
+            let e = icons.list.iter_mut().find(|e| e.owner == owner).unwrap();
+            e.put = Some((
+                crate::game_picture::Place {
+                    dictionary: 1,
+                    at: 8,
+                },
+                11,
+                22,
+            ));
+            e.spare
+        };
+        let mut marks = mark_with(&handle);
+        resolve(owner, &mut marks);
+        assert_eq!(marks[0].icon, Some(hash_of(spare)));
+        let mut marks = mark_with(&handle);
+        resolve("someone-else", &mut marks);
+        assert_eq!(marks[0].icon, None, "another resource can't use it");
+
+        // A stock sprite passes through.
+        let mut marks = mark_with("blip_race");
+        resolve(owner, &mut marks);
+        assert!(marks[0].icon.is_some());
+
+        // Gone: the handle is refused, also after the sprite is reused.
+        remove(owner, "one");
+        let mut marks = mark_with(&handle);
+        resolve(owner, &mut marks);
+        assert_eq!(marks[0].icon, None);
+        settle(Some(owner), |_| Restore::Done);
+        let again = set("handle-test-2", "two", &image).unwrap();
+        assert_ne!(again, handle);
+        wait_made("handle-test-2");
+        let mut marks = mark_with(&handle);
+        resolve("handle-test-2", &mut marks);
+        assert_eq!(marks[0].icon, None, "the old handle stays dead");
+        release("handle-test-2");
+        settle(None, |_| Restore::Done);
+    }
+
+    #[test]
+    fn a_sprite_stays_reserved_until_the_game_picture_is_back() {
+        let _t = turn();
+        let image = png(1, 1);
+        let owner = "restore-test";
+        set(owner, "one", &image).unwrap();
+        wait_made(owner);
+        let spare = {
+            let mut icons = icons();
+            let e = icons.list.iter_mut().find(|e| e.owner == owner).unwrap();
+            e.put = Some((
+                crate::game_picture::Place {
+                    dictionary: 1,
+                    at: 8,
+                },
+                11,
+                22,
+            ));
+            e.spare
+        };
+        // Let it go while the game refuses the swap.
+        let mut icons_now = icons();
+        let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut icons_now.list)
+            .into_iter()
+            .partition(|e| e.owner == owner);
+        icons_now.list = kept;
+        assert!(hold(&mut icons_now, gone));
+        assert!(taken(&icons_now).contains(&spare), "reserved");
+        drop(icons_now);
+
+        settle(Some(owner), |_| Restore::Retry("busy"));
+        assert!(
+            taken(&icons()).contains(&spare),
+            "still reserved after a refusal"
+        );
+        let other = set("restore-test-2", "x", &image).unwrap();
+        wait_made("restore-test-2");
+        assert!(
+            icons().list.iter().all(|e| e.spare != spare),
+            "nobody else is given it, got {other}"
+        );
+
+        settle(Some(owner), |_| Restore::Done);
+        assert!(
+            !icons().restoring.iter().any(|r| r.owner == owner),
+            "free once the game picture is back"
+        );
+        release("restore-test-2");
+        settle(None, |_| Restore::Retired);
+    }
+
+    #[test]
+    fn registration_is_bounded() {
+        let _t = turn();
         let image = png(1, 1);
         let owner = "limit-test";
         for i in 0..8 {
             let name = format!("icon{i}");
-            let sprite = set(owner, &name, &image).unwrap();
-            assert_eq!(set(owner, &name, &image).unwrap(), sprite);
+            let handle = set(owner, &name, &image).unwrap();
+            assert_eq!(set(owner, &name, &image).unwrap(), handle);
         }
         assert!(set(owner, "ninth", &image).is_err());
-        assert!(set(owner, "icon0", &png(2, 2)).is_err());
-        let sprite = set(owner, "icon0", &image).unwrap();
-        let mut marks = vec![crate::race::mark(1., 2., 3., "place", None, Some(&sprite)).unwrap()];
-        resolve(&mut marks);
-        assert_eq!(
-            marks[0].icon, None,
-            "built-in kind while texture is unavailable"
-        );
+        wait_made(owner);
         remove(owner, "icon0");
+        settle(Some(owner), |_| Restore::Done);
         assert!(set(owner, "ninth", &image).is_ok());
+        wait_made(owner);
         release(owner);
+        settle(None, |_| Restore::Done);
+    }
+
+    #[test]
+    fn a_bad_png_body_is_dropped_by_the_worker() {
+        let _t = turn();
+        // A good header with a broken body: the header check passes, the
+        // worker's decode fails and the registration is taken back.
+        let mut broken = png(4, 4);
+        let n = broken.len();
+        for b in &mut broken[n / 2..n - 12] {
+            *b ^= 0xA5;
+        }
+        let owner = "broken-test";
+        let handle = set(owner, "b", &broken).unwrap();
+        wait_made(owner);
+        assert!(icons().list.iter().all(|e| e.owner != owner));
+        let mut marks = mark_with(&handle);
+        resolve(owner, &mut marks);
+        assert_eq!(marks[0].icon, None);
+        assert!(
+            icons()
+                .notes
+                .iter()
+                .any(|n| n.contains("broken-test") || n.contains("of broken-test"))
+        );
+        icons().notes.clear();
     }
 }

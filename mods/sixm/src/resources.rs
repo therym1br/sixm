@@ -2438,10 +2438,13 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
             crate::map_icons::tick(m);
             let mut race_marks = s.race_marks.clone();
-            crate::map_icons::resolve(&mut race_marks);
+            crate::map_icons::resolve(crate::race::RESOURCE, &mut race_marks);
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &race_marks);
-            let mut mine = crate::race::merged(&s.map_marks);
-            crate::map_icons::resolve(&mut mine);
+            let mut by_resource = s.map_marks.clone();
+            for (owner, marks) in &mut by_resource {
+                crate::map_icons::resolve(owner, marks);
+            }
+            let mine = crate::race::merged(&by_resource);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             if !std::mem::replace(&mut rt.looks_adopted, true) {
                 crate::tailor::adopt(m);
@@ -8609,10 +8612,8 @@ mod map_icon_api_tests {
             encoder.write_header().unwrap().write_image_data(&[255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
         }
         let files = BTreeMap::from([("icons/test.png".into(), base64::engine::general_purpose::STANDARD.encode(bytes))]);
-        // Converting a picture takes about 0.6 ms in a release build and 50 ms in a
-        // debug one, which can pass the client limit (100 ms) on a busy machine.
-        let slow_ok = Limits { per_call: std::time::Duration::from_secs(10), ..Limits::CLIENT };
-        let vm = Vm::new("map-api-register-test", slow_ok, |_| {}).unwrap();
+        let _turn = crate::map_icons::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = Vm::new("map-api-register-test", Limits::CLIENT, |_| {}).unwrap();
         map_icon(&vm, files, true).unwrap();
         vm.load("test", r#"
             local icon, why = map.icon("test", "icons/test.png")
@@ -8620,6 +8621,7 @@ mod map_icon_api_tests {
             assert(map.icon("test", "icons/test.png") == icon)
             assert(map.icon("test", nil) == nil)
         "#).unwrap();
+        crate::map_icons::wait_made("map-api-register-test");
         crate::map_icons::release("map-api-register-test");
     }
 

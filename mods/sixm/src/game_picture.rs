@@ -685,32 +685,89 @@ pub fn keep_ours(name: &str, hash: u32, ours: usize, width: u32, height: u32, fo
     .ok_or("the UI lock faulted")?
 }
 
-/// Puts `old` back at `place`, only if the store's dictionary `name` is
-/// still `place.dictionary` and `place.at` still holds `ours`: a dictionary
-/// the game loaded again has its own pictures already. Whether it was put.
-pub fn put_back(name: &str, place: Place, ours: usize, old: usize) -> bool {
-    let Some(base) = crate::pool::title() else { return false };
+/// What putting the game's own texture back came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restore {
+    /// The game's texture is back and ours is released.
+    Done,
+    /// Ours is positively no longer in the game's dictionary (the game loaded
+    /// the dictionary again, or something else replaced our texture), so there
+    /// is nothing to put back. Ours is not released: the game may have freed it.
+    Retired,
+    /// Not known yet (the game could not be read, or the swap was refused):
+    /// keep the slot and the game's texture, and try again.
+    Retry(&'static str),
+}
+
+/// What to do about `ours` in the dictionary as it is now. `current` is the
+/// dictionary the store holds now (None: the store could not be read),
+/// `expected` the one we put our texture in, and `list` its pictures now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Swap the texture at this index of the current table.
+    Swap(usize),
+    Retired,
+    Retry(&'static str),
+}
+
+/// Decides from the dictionary as it is now, never from a saved address: a
+/// dictionary pointer that matches says nothing about its table.
+pub fn restore_plan(current: Option<usize>, expected: usize, list: Option<&[(u32, usize)]>, hash: u32, ours: usize) -> Plan {
+    let Some(current) = current else { return Plan::Retry("the store's dictionary can't be read") };
+    if current != expected {
+        return Plan::Retired;
+    }
+    let Some(list) = list else { return Plan::Retry("its pictures can't be read") };
+    match list.iter().position(|(h, t)| *h == hash && *t == ours) {
+        Some(index) => Plan::Swap(index),
+        None if list.iter().any(|(_, t)| *t == ours) => Plan::Retry("our picture is at another place"),
+        None => Plan::Retired,
+    }
+}
+
+/// Puts `old` back where our texture `ours` is in the store's dictionary
+/// `name` (picture `hash`). The dictionary and the slot are resolved again
+/// with the UI lock held; the saved address is not trusted.
+pub fn put_back(name: &str, hash: u32, place: Place, ours: usize, old: usize) -> Restore {
+    let Some(base) = crate::pool::title() else { return Restore::Retry("no title") };
     if checks(base).is_err() {
-        return false;
+        return Restore::Retry("the title is not the one checked");
     }
     let key = key_for(name);
     crate::game_home::ui_locked(|base| {
-        let Some(slot) = slot_of(base + STORE, key) else { return false };
         let mut b = [0u8; 8];
-        if !crate::pool::copy(slot, &mut b) || usize::from_le_bytes(b) != place.dictionary {
-            return false;
-        }
-        // SAFETY: the pointer we wrote, in the dictionary the store still
-        // holds, swapped back only while it holds ours.
-        unsafe {
-            if (*(place.at as *const AtomicUsize)).compare_exchange(ours, old, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                let release: extern "system" fn(usize) = std::mem::transmute(base + RELEASE_TEXTURE.0);
-                release(ours);
-                true
-            } else { false }
+        let current = slot_of(base + STORE, key)
+            .and_then(|slot| crate::pool::copy(slot, &mut b).then(|| usize::from_le_bytes(b)))
+            .filter(|d| *d != 0);
+        let list = current.and_then(entries_of);
+        match restore_plan(current, place.dictionary, list.as_deref(), hash, ours) {
+            Plan::Retired => Restore::Retired,
+            Plan::Retry(why) => Restore::Retry(why),
+            Plan::Swap(index) => {
+                let Some(dictionary) = current else { return Restore::Retry("no dictionary") };
+                let Some(textures) = crate::pool::copy(dictionary + 0x30, &mut b).then(|| usize::from_le_bytes(b)) else {
+                    return Restore::Retry("no textures");
+                };
+                let at = textures + index * 8;
+                if !writable(at) {
+                    return Restore::Retry("its pictures are read-only memory");
+                }
+                // SAFETY: the pointer of picture `hash` in the dictionary the
+                // store holds now, found again just above, swapped back only
+                // while it still holds ours.
+                unsafe {
+                    if (*(at as *const AtomicUsize)).compare_exchange(ours, old, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        let release: extern "system" fn(usize) = std::mem::transmute(base + RELEASE_TEXTURE.0);
+                        release(ours);
+                        Restore::Done
+                    } else {
+                        Restore::Retry("the swap was refused")
+                    }
+                }
+            }
         }
     })
-    .unwrap_or(false)
+    .unwrap_or(Restore::Retry("the UI lock faulted"))
 }
 
 /// Where picture `hash` of the store's dictionary (`key`, called `name`)
@@ -840,4 +897,40 @@ fn entries_of(dictionary: usize) -> Option<Vec<(u32, usize)>> {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{restore_plan, Plan};
+
+    const H: u32 = 0x21E7915E;
+
+    #[test]
+    fn restore_follows_the_dictionary_as_it_is_now() {
+        let list = [(1, 100), (H, 222), (9, 300)];
+        assert_eq!(restore_plan(Some(7), 7, Some(&list), H, 222), Plan::Swap(1));
+        // The table moved inside the same dictionary: the index is found
+        // again, not taken from a saved address.
+        let moved = [(H, 222), (1, 100)];
+        assert_eq!(restore_plan(Some(7), 7, Some(&moved), H, 222), Plan::Swap(0));
+    }
+
+    #[test]
+    fn restore_waits_when_it_cannot_tell() {
+        let list = [(H, 222)];
+        assert!(matches!(restore_plan(None, 7, Some(&list), H, 222), Plan::Retry(_)), "store unreadable");
+        assert!(matches!(restore_plan(Some(7), 7, None, H, 222), Plan::Retry(_)), "pictures unreadable");
+        let elsewhere = [(5, 222), (H, 300)];
+        assert!(
+            matches!(restore_plan(Some(7), 7, Some(&elsewhere), H, 222), Plan::Retry(_)),
+            "ours is still in the dictionary, not where it should be"
+        );
+    }
+
+    #[test]
+    fn restore_gives_up_only_when_ours_is_known_gone() {
+        let list = [(H, 300), (1, 100)];
+        assert_eq!(restore_plan(Some(8), 7, Some(&list), H, 222), Plan::Retired, "another dictionary");
+        assert_eq!(restore_plan(Some(7), 7, Some(&list), H, 222), Plan::Retired, "ours is not in it");
+    }
 }
